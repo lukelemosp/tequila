@@ -150,6 +150,15 @@ pub struct ProbeResult {
     pub sample: Vec<String>,
 }
 
+/// Result of adding the optional built-in default sources.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultSourcesReport {
+    pub added: Vec<SourceView>,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sort {

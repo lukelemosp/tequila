@@ -60,8 +60,8 @@ impl Answer {
     }
 }
 
-/// Path, `User-Agent` and `Range` of a request.
-type Asked = (String, String, Option<String>);
+/// Path, `User-Agent`, `Range` and `Accept` of a request.
+type Asked = (String, String, Option<String>, String);
 
 struct Server {
     url: String,
@@ -122,7 +122,7 @@ fn serve(
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let (mut agent, mut range) = (String::new(), None);
+    let (mut agent, mut range, mut accept) = (String::new(), None, String::new());
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? <= 2 {
@@ -132,6 +132,7 @@ fn serve(
         match name.to_ascii_lowercase().as_str() {
             "user-agent" => agent = value.trim().to_owned(),
             "range" => range = Some(value.trim().to_owned()),
+            "accept" => accept = value.trim().to_owned(),
             _ => {}
         }
     }
@@ -145,7 +146,7 @@ fn serve(
         .as_deref()
         .and_then(|range| range.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok())
         .filter(|_| answer.status == 200);
-    asked.lock().unwrap().push((path, agent, range));
+    asked.lock().unwrap().push((path, agent, range, accept));
     if let Some(from) = from {
         let from: usize = from;
         answer.status = 206;
@@ -492,7 +493,7 @@ fn the_launcher_says_who_it_is_and_follows_robots_txt() {
     bench.add(&server.at("/a.json"));
     assert_eq!(server.asked("/robots.txt"), 1, "asked once an hour");
     let asked = server.asked.lock().unwrap();
-    assert!(asked.iter().all(|(_, agent, _)| agent.starts_with("TequilaLauncher/")));
+    assert!(asked.iter().all(|(_, agent, ..)| agent.starts_with("TequilaLauncher/")));
     drop(asked);
 
     // A site in trouble may have rules.
@@ -865,6 +866,23 @@ fn a_download_that_a_site_refuses_goes_to_the_browser() {
 }
 
 #[test]
+fn githubs_interface_is_asked_for_the_file_alone() {
+    let server = Server::start(&[("/api/assets/1", file(b"zip")), ("/camp.zip", file(b"zip"))]);
+    let http = Http::for_source(&server.url)
+        .unwrap()
+        .with_github_at(server.at("/api"));
+    for (path, accept) in [
+        ("/api/assets/1", "application/octet-stream"),
+        ("/camp.zip", "application/octet-stream, */*;q=0.8"),
+    ] {
+        http.open(&server.at(path), 0).unwrap();
+        let asked = server.asked.lock().unwrap();
+        let sent = asked.iter().find(|(own, ..)| own == path).unwrap();
+        assert_eq!(sent.3, accept, "{path}");
+    }
+}
+
+#[test]
 fn a_download_that_breaks_off_goes_on() {
     let bench = Bench::new();
     let content: Vec<u8> = (0..400_000u32).map(|n| (n * 7 % 251) as u8).collect();
@@ -882,7 +900,7 @@ fn a_download_that_breaks_off_goes_on() {
     let ranges: Vec<_> = asked
         .iter()
         .filter(|(path, ..)| path == "/camp.zip")
-        .map(|(_, _, range)| range.clone())
+        .map(|(_, _, range, _)| range.clone())
         .collect();
     assert_eq!(ranges.len(), 2);
     assert_eq!(ranges[0], None);
@@ -1156,4 +1174,48 @@ fn one_source_that_cannot_be_asked_leaves_the_other_updates() {
         let found: Vec<_> = check.updates.iter().map(|update| &update.key).collect();
         assert_eq!(found, [other]);
     }
+}
+
+#[test]
+fn default_source_presets_decode_to_valid_https_urls() {
+    let urls = sources::default_source_urls();
+    assert_eq!(urls.len(), 2);
+    for raw in &urls {
+        let parsed = reqwest::Url::parse(raw).expect("preset must be a valid URL");
+        assert_eq!(parsed.scheme(), "https");
+        let host = parsed.host_str().expect("preset must have a host");
+        assert!(host.contains('.'));
+    }
+    assert_ne!(urls[0], urls[1]);
+}
+
+#[test]
+fn add_presets_adds_skips_duplicates_and_keeps_going_on_error() {
+    let bench = Bench::new();
+    let first = Server::start(&[("/mods", listing("1.0"))]);
+    let second = Server::start(&[("/mods/", listing("2.0"))]);
+    let broken = Server::start(&[("/broken", status(500, "down"))]);
+
+    let urls = vec![
+        first.at("/mods"),
+        broken.at("/broken"),
+        second.at("/mods/"),
+    ];
+    let report = bench.sources.add_presets(&urls, http_for).unwrap();
+    assert_eq!(report.added.len(), 2);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(bench.sources.list().unwrap().len(), 2);
+
+    // Repeating (even with/without trailing slash) skips already-added sources.
+    let repeat_urls = vec![
+        first.at("/mods/"),
+        second.at("/mods"),
+        broken.at("/broken"),
+    ];
+    let second_report = bench.sources.add_presets(&repeat_urls, http_for).unwrap();
+    assert!(second_report.added.is_empty());
+    assert_eq!(second_report.skipped, 2);
+    assert_eq!(second_report.errors.len(), 1);
+    assert_eq!(bench.sources.list().unwrap().len(), 2);
 }

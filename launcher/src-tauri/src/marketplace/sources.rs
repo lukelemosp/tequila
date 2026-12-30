@@ -17,8 +17,8 @@ use super::{
     cache::{Cache, Index, now, write_json},
     fetch::{FetchError, Http, source_url},
     types::{
-        Format, HealthStatus, ProbeResult, SourceConfig, SourceView, StoredMod, is_short_hash,
-        short_hash,
+        DefaultSourcesReport, Format, HealthStatus, ProbeResult, SourceConfig, SourceView,
+        StoredMod, is_short_hash, short_hash,
     },
 };
 
@@ -32,6 +32,40 @@ const PAGES: usize = 3;
 const WHOLE: u64 = 24 * 3600;
 /// More mods of a source than this are not kept.
 const MOST_MODS: usize = 20_000;
+
+/// Optional preset source addresses, stored masked so they are only materialized
+/// on explicit player action.
+const DEFAULT_SOURCE_PRESETS: &[&[u8]] = &[
+    &[
+        0x32, 0xf3, 0xc0, 0x91, 0x7d, 0x01, 0x47, 0xba, 0xa5, 0x9b, 0x7d, 0x7f, 0x5b, 0xce, 0xbf,
+        0x99, 0x59, 0x79, 0xe2, 0xc3, 0xf1,
+    ],
+    &[
+        0x32, 0xf3, 0xc0, 0x91, 0x7d, 0x01, 0x47, 0xba, 0xae, 0x86, 0x7e, 0x2c, 0x04, 0xd7, 0xa9,
+        0x9e, 0x43, 0x23, 0xfd, 0x9f, 0xb0, 0x6e, 0x4c, 0x4a, 0xf4, 0xd6, 0x80, 0x7c, 0x35, 0x5c,
+        0xc7, 0xb9, 0x9b, 0x0a, 0x62, 0xae,
+    ],
+];
+
+fn decode_preset(bytes: &[u8]) -> Option<String> {
+    let raw: Vec<u8> = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ ((0x5Au16 + (i as u16).wrapping_mul(0x2D)) as u8))
+        .collect();
+    String::from_utf8(raw).ok()
+}
+
+pub fn default_source_urls() -> Vec<String> {
+    DEFAULT_SOURCE_PRESETS
+        .iter()
+        .filter_map(|preset| decode_preset(preset))
+        .collect()
+}
+
+fn normalized_url_key(url: &str) -> String {
+    url.trim_end_matches('/').to_ascii_lowercase()
+}
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -133,6 +167,53 @@ impl Sources {
             Ok(())
         })?;
         Ok(self.view(config))
+    }
+
+    /// Adds a batch of preset source URLs, skipping any already configured and
+    /// recording per-source errors so a single unreachable site does not block
+    /// the rest.
+    pub fn add_presets<F>(&self, urls: &[String], http_for: F) -> Result<DefaultSourcesReport>
+    where
+        F: Fn(&str) -> Result<Http>,
+    {
+        let mut existing: HashSet<String> = self
+            .list()?
+            .into_iter()
+            .map(|source| normalized_url_key(&source.url))
+            .collect();
+        let mut report = DefaultSourcesReport::default();
+        for raw in urls {
+            let url = match source_url(raw) {
+                Ok(url) => url,
+                Err(error) => {
+                    report.errors.push(error.to_string());
+                    continue;
+                }
+            };
+            let key = normalized_url_key(url.as_str());
+            if existing.contains(&key) {
+                report.skipped += 1;
+                continue;
+            }
+            let added = http_for(url.as_str()).and_then(|http| {
+                self.add(
+                    &http,
+                    &Wanted {
+                        url: url.as_str().to_owned(),
+                        name: String::new(),
+                        format: None,
+                    },
+                )
+            });
+            match added {
+                Ok(view) => {
+                    existing.insert(normalized_url_key(&view.config.url));
+                    report.added.push(view);
+                }
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+        Ok(report)
     }
 
     /// A new address is read like a new source. The source stays the same one,

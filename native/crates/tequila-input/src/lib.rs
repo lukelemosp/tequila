@@ -13,6 +13,7 @@ pub mod aim;
 mod band;
 mod chord_gate;
 mod controls_ini;
+mod create_tap;
 mod engine;
 mod feedback;
 mod feel;
@@ -28,6 +29,7 @@ mod joined;
 mod keys;
 pub mod layouts;
 mod linearlook;
+mod mapmark;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
@@ -69,6 +71,7 @@ pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
 // The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it, live from the menus.
 pub use frame::set_background_pads;
+pub use hotkeys::{chord_buttons, chord_text, menu_chord, set_capturing_chord, set_menu_chord};
 pub use gin_feel::set_boost as set_haptics_boost;
 pub use ps5_trigger::set_trigger_boost;
 pub use touchpad::{set_mode as set_touchpad, set_speed as set_touch_speed};
@@ -268,6 +271,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         if !truekeys() { prompts::install(&image); }
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);
+        mapmark::install(base);
         if !truekeys() {
             mouselook::install_asked(base);
             linearlook::install(base, image.info().size_of_image as usize);
@@ -323,6 +327,11 @@ pub fn interface_at(place: [f32; 4]) {
 /// The start screen is answered for the player, until the world is there.
 pub fn answer_start_screen(on: bool) {
     frame::answer_start_screen(on);
+}
+
+/// Arms a one-shot virtual pad claim so Fast Startup can bind Player 0's pad without a simulated press.
+pub fn claim_virtual_pad() {
+    engine::claim_virtual_pad();
 }
 
 /// The pad shortcut must work even when the mouse hooks are disabled.

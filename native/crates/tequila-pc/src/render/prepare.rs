@@ -153,10 +153,16 @@ enum ReadyState {
 
 /// Below this pipeline cache size, Windows' cache file ratio is too noisy to judge.
 const MIN_CODE_FOR_CACHE_RATIO: u64 = 512 << 20;
+/// Windows' file has at least this part of `pipelines.bin`, if it is whole ([`windows_cache_healthy`]).
+const WHOLE_CACHE_PART: u64 = 32;
 
 /// Whether Windows' D3DSCache file is large enough relative to `pipelines.bin` to trust it instead of keeping the driver's own cache active.
+///
+/// A whole one is small: after a complete preparation of 121,211 pipelines (driver 621.47) it had 342 MiB beside a `pipelines.bin` of 3,788, an eleventh,
+/// and no draw waited for a pipeline with it. So only one with less than about a third of that counts as cut short here. One that shrank since the
+/// pipelines were made is told by its own size ([`Place::current_bytes`]), and one that lost some of them by how long they take ([`super::finished`]).
 fn windows_cache_healthy(place_bytes: u64, code_bytes: u64) -> bool {
-    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / 4
+    code_bytes < MIN_CODE_FOR_CACHE_RATIO || place_bytes >= code_bytes / WHOLE_CACHE_PART
 }
 
 impl Ready {
@@ -574,6 +580,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> (Came, bool
     let id = card::luid(unsafe { device.GetAdapterLuid() });
     other.env(COMPILES, threads).env(card::ADAPTER_LUID, format!("{id:016x}"));
     other.env(SECONDS, seconds);
+    let (light, chosen) = super::renewed::told();
+    other.env(light, chosen);
     // (Each empties the file it writes to. With one for both, this process would write on in the middle of the other one's lines, and nobody who reads
     // along would see what became of the start.)
     if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|log| own_log(Path::new(&log))) {

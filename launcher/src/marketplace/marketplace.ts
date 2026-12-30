@@ -14,7 +14,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { getLanguage, t } from '../i18n'
 import strings from './strings.json'
 import type {
-  BrowseResult, Facet, Format, InstalledMod, InstallReport, MarketplaceMod, ModDetail, ModFile, ModUpdate, ProbeResult,
+  BrowseResult, DefaultSourcesReport, Facet, Format, InstalledMod, InstallReport, MarketplaceMod, ModDetail, ModFile, ModUpdate, ProbeResult,
   Progress, Source, Stage, UpdateCheck,
 } from './types'
 
@@ -150,6 +150,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   let panel: ModPanel | SourcePanel | undefined
   /** What had the keyboard before the panel opened. */
   let from: Element | null = null
+  let addingDefaults = false
 
   const sources = (): Source[] => result?.sources ?? []
   const sourceOf = (key: string) => sources().find(own => own.id === key.split('-')[0])
@@ -212,7 +213,10 @@ export function createMarketPage(host: MarketHost): MarketPage {
       <span class="market-welcome-icon">${icons.market}</span>
       <h2>${strings.noSourcesTitle}</h2>
       <p>${strings.noSourcesText}</p>
-      <button type="button" class="btn primary" data-market="add">${strings.addSource}</button>
+      <div class="market-buttons market-welcome-actions">
+        <button type="button" class="btn primary" data-market="add-defaults" ${addingDefaults ? 'disabled' : ''}>${addingDefaults ? strings.addingDefaults : strings.addDefaults}</button>
+        <button type="button" class="btn" data-market="add" ${addingDefaults ? 'disabled' : ''}>${strings.addSource}</button>
+      </div>
       <p class="setting-desc">${strings.noSourcesFormats}</p>
       <p class="setting-desc">${strings.sourceRules}</p>
     </section>`
@@ -481,7 +485,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   // ------------------------------------------------------- the sources' panel --
 
   function sourcesBody(own: SourcePanel): string {
-    const busy = own.busy ? 'disabled' : ''
+    const busy = own.busy || addingDefaults ? 'disabled' : ''
     const tested = own.tested && `
       <div class="market-tested" role="status">
         <strong>${icons.check}<span>${fill(own.tested.hasMore ? strings.foundMore : strings.found, own.tested.count)}</span></strong>
@@ -510,6 +514,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
         <div class="market-buttons">
           <button type="submit" class="btn primary" ${busy}>${save}</button>
           <button type="button" class="btn" data-market="test" ${busy}>${own.busy === 'test' ? strings.testing : strings.test}</button>
+          ${!own.id ? `<button type="button" class="btn" data-market="add-defaults" ${busy}>${addingDefaults ? strings.addingDefaults : strings.addDefaults}</button>` : ''}
           ${own.id ? `<button type="button" class="btn ghost" data-market="sources">${strings.cancel}</button>` : ''}
         </div>
         <p class="setting-desc"><span>${strings.noSourcesFormats}</span> <span>${strings.robotsHint}</span></p>
@@ -564,6 +569,49 @@ export function createMarketPage(host: MarketHost): MarketPage {
     }
     own.busy = undefined
     if (panel === own) drawSources()
+  }
+
+  async function addDefaultSources(): Promise<void> {
+    if (addingDefaults || (panel?.kind === 'sources' && panel.busy)) return
+    const hadSources = sources().length > 0
+    addingDefaults = true
+    if (panel?.kind === 'sources') panel.failed = undefined
+    redraw()
+    drawSources()
+    try {
+      const report = await invoke<DefaultSourcesReport>('marketplace_add_default_sources')
+      addingDefaults = false
+      if (report.added.length > 0) {
+        host.notice(
+          report.added.length === 1
+            ? strings.defaultsAddedOne
+            : fill(strings.defaultsAdded, report.added.length),
+        )
+        view = 'browse'
+        page = 1
+        await browse()
+        if (panel?.kind === 'sources') {
+          if (!hadSources) closePanel()
+          else drawPanel(true)
+        }
+        for (const saved of report.added) {
+          if (saved.hasMore) void sync(saved.id, true)
+        }
+      } else if (report.errors.length > 0) {
+        const message = fill(strings.defaultsFailed, report.errors.join(' · '))
+        if (panel?.kind === 'sources') panel.failed = message
+        else host.notice(message, true)
+      } else {
+        host.notice(strings.defaultsAlready)
+      }
+    } catch (error) {
+      addingDefaults = false
+      const message = String(error)
+      if (panel?.kind === 'sources') panel.failed = message
+      else host.notice(message, true)
+    }
+    redraw()
+    drawSources()
   }
 
   async function saveSource(): Promise<void> {
@@ -1070,6 +1118,9 @@ export function createMarketPage(host: MarketHost): MarketPage {
         case 'add':
         case 'sources':
           openSources()
+          break
+        case 'add-defaults':
+          await addDefaultSources()
           break
         case 'edit':
           openSources(value)

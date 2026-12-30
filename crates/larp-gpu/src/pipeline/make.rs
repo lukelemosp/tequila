@@ -3316,6 +3316,8 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
                 spans: Vec::new(),
             },
         ],
+        tabs: Vec::new(),
+        active_tab: 0,
     };
     if let Some(Pressure { resource, slots }) = pressure {
         let resource = match resource {

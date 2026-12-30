@@ -14,7 +14,9 @@ cbuffer PtFrame : register(b0, space0) {
 #ifdef PT_SUN_ALPHA
     uint   sun_slot_meta_count; uint sun_bias_bound;
     uint   sun_surface_depth_slot; uint sun_height_slot; uint sun_flags_slot; uint sun_instance_bytes;
-    uint   sun_projection_bytes;
+    uint   sun_projection_bytes; uint sun_cloud_tex_slot;
+    uint   sun_pad0; uint sun_pad1;
+    float3 sun_eye; float sun_pad2;
 #endif
 #ifdef STANDALONE_OCCLUSION
     float  horizon_width;   uint contact_mask;

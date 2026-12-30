@@ -78,10 +78,10 @@ fn the_variable_goes_before_the_setting_and_the_other_only_takes_it_back() {
 }
 
 #[test]
-fn every_program_has_its_form_and_one_two() {
+fn every_program_has_its_form_and_material_stays_usual() {
     let all = forms();
-    assert_eq!(all.len(), 6);
-    assert_eq!(all.iter().filter(|(hash, _)| *hash == MATERIAL).map(|(_, form)| *form).collect::<Vec<_>>(), [REFLECTIONS, TITLES]);
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|&(hash, form)| hash != 0xf0c9_1b4d_2578_f5bf && form == REFLECTIONS));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn the_card_takes_every_form() {
     while !there() && began.elapsed().as_secs() < 120 {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(there() && programs.second(OPAQUE, TITLES).is_none());
+    assert!(there() && programs.second(OPAQUE, 82).is_none());
 }
 
 #[test]
@@ -352,8 +352,8 @@ fn how_rough_a_surface_may_be_for_raw_rays() {
         let (rough, why) = rough_from(Some(wrong));
         assert!(rough == ROUGH && why.is_some_and(|why| why.contains("LARP_RR_RAW_ROUGH")), "{wrong}");
     }
-    // (What it is for lies below it.)
-    assert!(ROUGH > 0.0 && ROUGH < 1.0);
+    // Opt-in by default so Max Ray Tracing does not leave rough surfaces un-denoised.
+    assert_eq!(ROUGH, 1.0);
 }
 
 #[test]
@@ -366,8 +366,8 @@ fn how_many_alike_a_pixel_needs_for_raw_rays() {
         let (alike, why) = alike_from(Some(wrong));
         assert!(alike == ALIKE && why.is_some_and(|why| why.contains("LARP_RR_RAW_ALIKE")), "{wrong}");
     }
-    // (The edge of a wall keeps its raw rays.)
-    assert!(ALIKE > 0 && ALIKE < 45);
+    // Opt-in by default so thin/rough surfaces are not left un-denoised.
+    assert_eq!(ALIKE, 0);
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn rough_surfaces_keep_the_engines_own() {
     }
     let frame = buffer(&gpu, &frame);
     let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
-    for (rough, right_kept) in [(ROUGH, true), (0.9, false), (1.0, false)] {
+    for (rough, right_kept) in [(0.35, true), (0.9, false), (1.0, false)] {
         let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
         let what = Energy {
             reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
@@ -433,7 +433,7 @@ fn small_things_keep_the_engines_own() {
     }
     let frame = buffer(&gpu, &frame);
     let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
-    for (alike, thin_kept) in [(ALIKE, true), (0, false)] {
+    for (alike, thin_kept) in [(20, true), (0, false)] {
         let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
         let what = Energy {
             reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],

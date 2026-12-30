@@ -549,11 +549,11 @@ impl End {
 
     /// The list only copies, and the end was at nothing it is at so far: it can go in front of the end.
     pub(super) fn leaves_alone(&self, touch: &Touch) -> bool {
-        self.keeps_behind(touch).is_none()
+        self.keeps_behind(touch, super::layouts::barrier_v2() && optimize()).is_none()
     }
 
     /// Why that list has to stay behind the end.
-    fn keeps_behind(&self, touch: &Touch) -> Option<&'static str> {
+    fn keeps_behind(&self, touch: &Touch, v2: bool) -> Option<&'static str> {
         let apart = |t: &u32| !self.writes.contains(t) && !self.reads.contains_key(t);
         // (A clock that is read behind the end stands for the whole frame, one in front of it for as much: the next one begins there.)
         let copies = !(touch.reads.is_empty() && touch.bytes_read.is_empty());
@@ -564,7 +564,18 @@ impl End {
             (self.wrote_own && touch.copied_own, "it copies the frame's own data"),
             (!touch.reads.iter().all(|r| apart(&r.0)), "the end was at a texture it copies"),
         ];
-        let why = whys.iter().find(|w| w.0).map(|w| w.1).or_else(|| (!self.meets(Some(touch)).is_empty()).then_some("the end was at bytes of it"));
+        let why = whys.iter().find(|w| w.0).map(|w| w.1).or_else(|| {
+            // A plain list has no texture writes, and apart() already checked
+            // every read. The exact span unions suffice for a yes/no answer.
+            let conflict = if v2 {
+                self.unsaid
+                    || touch.bytes_written.iter().any(|w| self.at_all.meet(*w))
+                    || touch.bytes_read.iter().any(|r| r[1] - r[0] < WIDE && self.at_written.meet(*r))
+            } else {
+                !self.meets(Some(touch)).is_empty()
+            };
+            conflict.then_some("the end was at bytes of it")
+        });
         if why.is_some() && says() && touch.bytes_read.iter().any(|b| b[2] == 0) {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 60 {
@@ -784,7 +795,7 @@ impl Light {
             return Ok(());
         }
         let Some(latest) = &self.places[self.latest] else { return Err("it has no place".into()) };
-        // SAFETY: a list of ours that the card is through with; ranges of sixteen bytes that the title's views showed; everything waits for everything.
+        // SAFETY: a list of ours that the card is through with, ranges of sixteen bytes that the title's views showed.
         unsafe {
             let through = |s: &Small| s.fence.GetCompletedValue() >= s.n;
             let i = match self.lists.iter().position(through) {
@@ -801,12 +812,20 @@ impl Light {
                 }
             };
             let small = &mut self.lists[i];
-            super::rays::barrier(&small.list);
+            // This copy is the only command in its own ExecuteCommandLists.
+            // Both buffers are coherent at execution boundaries. Submission
+            // orders other queues with fences. Revisit if this is ever batched.
+            let v2 = super::layouts::barrier_v2();
+            if !v2 {
+                super::rays::barrier(&small.list);
+            }
             if let Some(buffers) = latest.buffers.upgrade() {
                 buffers.invalidate(latest.address, MEASURE);
             }
             small.list.CopyBufferRegion(&latest.buffer, latest.from, &own, 0, MEASURE);
-            super::rays::barrier(&small.list);
+            if !v2 {
+                super::rays::barrier(&small.list);
+            }
             small.list.Close().map_err(err("the list's end"))?;
             queue.ExecuteCommandLists(&[Some(small.list.cast().map_err(err("the list"))?)]);
             small.n += 1;
@@ -1267,6 +1286,62 @@ mod tests {
     }
 
     #[test]
+    fn copy_admission_matches_full_hazard_reporting() {
+        let mut end = End::default();
+        end.add(Some(&touch(&[(1, View(7))], &[2], &[[10, 20, 0], [20, 30, 1]], &[[40, 45, 2], [44, 50, 3]])));
+        for unknown in [false, true] {
+            if unknown {
+                end.add(None);
+            }
+            for at in 1..60 {
+                for len in [1, 8, WIDE - 1, WIDE] {
+                    let range = [at, at + len, 0];
+                    for t in [
+                        touch(&[(3, By::Copy)], &[], &[range], &[]),
+                        touch(&[(3, By::Copy)], &[], &[], &[range]),
+                        touch(&[(1, By::Copy)], &[], &[range], &[]),
+                        touch(&[(2, By::Copy)], &[], &[], &[range]),
+                        Touch { asks: true, bytes_written: vec![range], ..Default::default() },
+                    ] {
+                        assert_eq!(end.keeps_behind(&t, true), end.keeps_behind(&t, false));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, run optimized with --nocapture"]
+    fn barrier_copy_admission_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut end = End::default();
+        let spans: Vec<_> = (1..=64).map(|i| [i * 256, i * 256 + 64, i]).collect();
+        end.add(Some(&touch(&[(1, View(7))], &[2], &[], &spans)));
+        let reads: Vec<_> = (3..11).map(|i| (i, By::Copy)).collect();
+        for (name, start) in [("disjoint", 65 * 256), ("overlap", 64 * 256)] {
+            let list = touch(&reads, &[], &[[start, start + 16, 0]], &[[128, 144, 0]]);
+            assert_eq!(end.keeps_behind(&list, true), end.keeps_behind(&list, false));
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..22 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..8192 {
+                        black_box(end.keeps_behind(black_box(&list), mode == 1));
+                    }
+                    if round >= 2 {
+                        samples[mode].push(start.elapsed().as_nanos() as f64 / 8192.);
+                    }
+                }
+            }
+            for (mode, mut times) in samples.into_iter().enumerate() {
+                times.sort_by(f64::total_cmp);
+                eprintln!("copy {name} v2={mode} median {:.1} ns/list", times[times.len() / 2]);
+            }
+        }
+    }
+
+    #[test]
     fn the_unlocked_check_can_only_reject_lists_the_end_would_keep_behind() {
         let mut end = End::default();
         end.add(Some(&touch(&[(6, View(1))], &[7], &[], &[[100, 120, 9]])));
@@ -1377,7 +1452,11 @@ mod tests {
         let heap: ID3D12DescriptorHeap = unsafe { gpu.device.CreateDescriptorHeap(&desc) }.expect("a heap");
         let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         let later = |from: u64| Later { buffer: buffer.clone(), from, va: 0x1000 + from, place: 0, at, address: from, buffers: Weak::new() };
-        let has = || [0, 64].map(|from| gpu.read_buffer(&buffer, from, 16)[0]);
+        let has = || [0, 64].map(|from| {
+            let bytes = gpu.read_buffer(&buffer, from, MEASURE);
+            assert_eq!(bytes, [bytes[0]; MEASURE as usize]);
+            bytes[0]
+        });
         gpu.write_buffer(&buffer, 0, &[1; 16]);
         gpu.write_buffer(&buffer, 64, &[2; 16]);
         let mut light = Light::default();
@@ -1392,11 +1471,30 @@ mod tests {
         // The end writes the third into our own memory: who reads its place meanwhile finds the first.
         light.before(&gpu.device, &gpu.queue);
         assert!(light.leaves(&gpu.device, &later(0)) && light.is_pending());
-        gpu.write_buffer(light.own.as_ref().expect("our own"), 0, &[3; 16]);
         assert_eq!(has(), [1, 2]);
-        // The next end takes the third from there. It never leaves two in a row for one place.
-        light.before(&gpu.device, &gpu.queue);
-        assert_eq!(has(), [3, 2]);
+        // Write through the redirected view on another queue. Only the queue
+        // wait orders it before the standalone copy, with no CPU wait in between.
+        // SAFETY: the visible view copies the one just made for our own buffer.
+        // All objects live through has(), which reads back behind the copy.
+        unsafe {
+            let d = &gpu.device;
+            let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let queue: ID3D12CommandQueue = d.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = d.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList7 = d.CreateCommandList(0, kind, &allocator, None).unwrap();
+            let visible: ID3D12DescriptorHeap = d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..desc }).unwrap();
+            d.CopyDescriptorsSimple(1, visible.GetCPUDescriptorHandleForHeapStart(), at, desc.Type);
+            list.SetDescriptorHeaps(&[Some(visible.clone())]);
+            list.ClearUnorderedAccessViewUint(visible.GetGPUDescriptorHandleForHeapStart(), at, light.own.as_ref().unwrap(), &[0x03030303; 4], &[]);
+            list.Close().unwrap();
+            let done: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&done, 1).unwrap();
+            gpu.queue.Wait(&done, 1).unwrap();
+            light.before(d, &gpu.queue);
+            assert_eq!(has(), [3, 2]);
+        }
+        // It never leaves two in a row for one place.
         assert!(!light.is_pending() && !light.leaves(&gpu.device, &later(0)) && light.leaves(&gpu.device, &later(64)));
         gpu.write_buffer(light.own.as_ref().expect("our own"), 0, &[4; 16]);
         // Without a next end it goes there all the same.

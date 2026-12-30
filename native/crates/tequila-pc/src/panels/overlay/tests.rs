@@ -17,7 +17,7 @@ fn facts() -> Facts {
         made: Made { upscaler: Some(("DLSS", [1704, 960])), hdr: true, reflex: 1, rays: true },
         each: Some(Each { draws: 5312.0, late: 0.0, held }),
         pipelines: 8421,
-        card: Some([[gb(8.6), gb(11.0)], [gb(0.7), gb(15.6)]]),
+        card: [Some([gb(8.6), gb(11.0)]), Some([gb(0.7), gb(15.6)])],
         kept: Kept { files: gb(4.1), free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9), rays: gb(0.2) },
         memory: Some(Memory { game: gb(9.4), committed: gb(14.2), free: gb(12.6), all: gb(31.2), left: gb(30.1) }),
         warm: Some(("64 °C".into(), temps::Heat::Normal)),
@@ -68,6 +68,19 @@ fn only_what_is_known_has_a_line() {
     assert_eq!(values(&none.rows)[..3], [("FPS", "-"), ("FRAME", "-"), ("LONGEST", "-")]);
     assert!(none.below.is_empty() && !values(&none.rows).iter().any(|v| ["VRAM", "DRAWS", "CPU PC"].contains(&v.0)));
     assert!(none.rows.windows(2).all(|two| two != [Row::Divider, Row::Divider]));
+}
+
+#[test]
+fn memory_rows_use_only_successful_segments_from_this_sample() {
+    let mut f = facts();
+    for (i, label, missing) in [(0, "VRAM", "SHARED"), (1, "SHARED", "VRAM")] {
+        f.card = [None, None];
+        f.card[i] = Some([0, 0]);
+        let all = f.stats(&Look::default());
+        let rows = values(&all.rows);
+        assert!(rows.contains(&(label, "0.0/0.0 GB")));
+        assert!(!rows.iter().any(|(name, _)| *name == missing));
+    }
 }
 
 #[test]
@@ -130,7 +143,7 @@ fn pictures_of_both_sizes() {
         card: n.card,
         processor: n.processor.map(|p| p[1]),
         celsius: Some(64),
-        card_memory: facts().card.map(|c| c[0]),
+        card_memory: facts().card[0],
         memory: facts().memory.map(|m| m.game),
     };
     let little = Says::Little(Said::of(&few, &Look::default()));

@@ -39,6 +39,10 @@ interface Library {
   hosts: string[], packages: Package[], last: string, rollback: string[], presets: string[], active: string,
   safe: boolean, crashed: boolean, good: boolean, feed: string, key: string, serial: number, releases: Release[],
   missing: Record<string,string[]>, catalog: [string,string,string][], error: string
+  warnings: Record<string,string[]>, ignored: string[], undo: string | null
+  configurable: string[], off_inside: string[]
+  deleted: Record<string,string[]>, gone: string[], broken: string[]
+    marketplace: { title: string, version: string | null, enabled: boolean }[]
 }
 export interface ModList {
   library?: Library
@@ -54,7 +58,29 @@ export interface ModList {
   mods: ModRow[]
 }
 
-/** With `conflicts`, nothing was installed: the player has to agree first. */
+interface Setting { section: string, key: string, nth: number, value: string }
+interface IniFile { path: string, hash: string, settings: Setting[] }
+
+/** The two words of a switch, off first, or nothing for a number or a text. */
+function switchWords({ key, value }: Setting): [string, string] | undefined {
+  const word = value.toLowerCase()
+  const pair = [['false', 'true'], ['off', 'on'], ['no', 'yes']].find(p => p.includes(word))
+    // `0` and `1` are numbers unless the key reads like a switch.
+    ?? (/^[01]$/.test(value) && /^(enable|disable|show|hide|use|allow)|enabled$/i.test(key) ? ['0', '1'] : undefined)
+  if (!pair) return undefined
+  const styled = (w: string) => value === value.toUpperCase() ? w.toUpperCase()
+    : value[0] === value[0].toUpperCase() ? w[0].toUpperCase() + w.slice(1) : w
+  return [styled(pair[0]), styled(pair[1])]
+}
+
+/** What installing would do; nothing is changed yet. */
+interface Preview {
+  packages: { title: string, version: string, installed: string | null, enabled: boolean, files: [string, string][], missing: string[] }[]
+  conflicts: string[]
+  blockers: string[]
+  notes: string[]
+}
+
 interface InstallReport {
   list: ModList
   installed: string[]
@@ -108,13 +134,13 @@ export function createModsPage(host: ModsHost): ModsPage {
   let installing = false
   let dropping = false
   let request = 0
-  /** Sources waiting for an answer about the files they would replace. */
-  let pending: { sources: string[]; conflicts: string[] } | undefined
+  /** Sources waiting for the player to agree to what was previewed. */
+  let pending: { sources: string[]; preview: Preview } | undefined
   let notes: string[] = []
 
   function summary() {
     const lib = list?.library
-    if (!lib) return "Mod Manager"
+    if (!lib) return ""
     if (lib.crashed) return "Last launch failed · Recovery"
     if (lib.safe) return "Safe mode · Mods off"
     if (list?.allOff || list?.envOff || lib.active === 'Vanilla') return "Mods off"
@@ -191,15 +217,6 @@ export function createModsPage(host: ModsHost): ModsPage {
     let html = list?.library ? '<div class="v-trust">Install trusted mods only. Native plugins run with the game and can access your PC.</div>' : renderCallout(strings.trustTitle, `<span>${strings.trustText}</span>`)
     if (list?.envOff) html += renderCallout(strings.envOffTitle, `<span>${strings.envOffText}</span>`)
     if (list?.gameFolder) html += renderCallout(strings.readOnlyTitle, `<span>${strings.readOnlyText}</span>`)
-    if (pending) {
-      const text = pending.conflicts.length === 1 ? strings.conflictOne : strings.conflictMany
-      html += renderCallout(
-        esc(fill(text, pending.conflicts.join(', '))),
-        `<span>${strings.conflictText}</span>`,
-        `<button type="button" class="btn sm primary" data-action="mods-replace" ${locked() ? 'disabled' : ''}>${strings.replace}</button>
-         <button type="button" class="btn sm ghost" data-action="mods-replace-cancel">${strings.cancel}</button>`,
-      )
-    }
     if (notes.length) {
       html += renderCallout(
         strings.notesTitle,
@@ -208,6 +225,115 @@ export function createModsPage(host: ModsHost): ModsPage {
       )
     }
     return html
+  }
+
+  /** The open package's settings, under its row. */
+  function rowSettings(id: string, lock: string): string {
+    if (editor?.id !== id) return ''
+    const { files, drafts } = editor
+    return `<div class="v-ini">${files.map((file, f) => {
+      let section = ''
+      const fields = file.settings.map((setting, s) => {
+        const heading = setting.section !== section ? `<h4 data-no-i18n>[${esc(section = setting.section)}]</h4>` : ''
+        const at = `${f}:${s}`
+        const value = drafts.get(at) ?? setting.value
+        const words = switchWords(setting)
+        const attrs = `data-ini="${at}" aria-label="${esc(setting.key)}" ${lock}`
+        const field = words
+          ? `<label class="switch"><input type="checkbox" ${attrs} ${value.toLowerCase() === words[1].toLowerCase() ? 'checked' : ''}><span class="switch-track"></span></label>`
+          : `<input type="text" ${attrs} value="${esc(value)}" maxlength="1024" spellcheck="false" ${/^-?\d+(\.\d+)?$/.test(setting.value) ? 'inputmode="decimal"' : ''}>`
+        return `${heading}<div class="v-ini-row"><span data-no-i18n>${esc(setting.key)}</span>${field}</div>`
+      }).join('')
+      return `<div class="v-ini-file"><code>${esc(file.path)}</code>${fields}
+        <div class="v-preview-actions">
+          <button type="button" class="btn sm primary" data-work="ini-save" data-id="${f}" ${lock}>${strings.iniSave}</button>
+        </div></div>`
+    }).join('')}</div>`
+  }
+
+  async function openSettings(id: string): Promise<void> {
+    try {
+      const files = await invoke<IniFile[]>('read_mod_settings', { config: host.config(), id })
+      editor = { id, files, drafts: new Map() }
+    } catch (error) {
+      editor = undefined
+      host.notice(error, true)
+    }
+    redraw()
+  }
+
+  /** Saves the changed values of one file. */
+  async function saveSettings(index: number): Promise<void> {
+    const open = editor
+    const file = open?.files[index]
+    if (!open || !file) return
+    const changes = file.settings.flatMap((setting, s) => {
+      const value = open.drafts.get(`${index}:${s}`)?.trim()
+      return value === undefined || value === setting.value ? [] : [{ ...setting, value }]
+    })
+    if (!changes.length) {
+      host.notice(strings.iniUnchanged)
+      return
+    }
+    await manage('ini', open.id, JSON.stringify({ path: file.path, hash: file.hash, changes }))
+  }
+
+  /** A package's compatibility warnings, under its row. */
+  function rowWarnings(lib: Library, id: string, lock: string): string {
+    const all = lib.warnings[id] ?? []
+    if (!all.length) return ''
+    const open = all.filter(w => !lib.ignored.includes(w)).length
+    const label = open ? fill(strings.warningsCount, open) : strings.warningsIgnored
+    return `<details class="v-warnings" data-open="w:${esc(id)}" ${opened.has('w:' + id) ? 'open' : ''}>
+      <summary><span class="v-state ${open ? 'warn' : 'idle'}">${esc(label)}</span></summary>
+      ${all.map(w => {
+        const ignored = lib.ignored.includes(w)
+        return `<div class="v-warning"><p class="${ignored ? '' : 'mods-problem'}">${esc(w)}</p>
+          <button type="button" class="btn sm ghost" data-work="ignore" data-id="${esc(w)}" ${lock}>${ignored ? strings.warningShow : strings.warningIgnore}</button></div>`
+      }).join('')}
+    </details>`
+  }
+
+  function renderPreview(): string {
+    if (!pending) return ''
+    const { packages, conflicts, blockers, notes: remarks } = pending.preview
+    const actions: Record<string, string> = {
+      add: strings.fileAdd, replace: strings.fileReplace, merge: strings.fileMerge,
+      keep: strings.fileKeep, same: strings.fileSame, remove: strings.fileRemove,
+    }
+    const problems = (title: string, lines: string[]) => lines.length
+      ? `<h4>${title}</h4>${lines.map(line => `<p class="mods-problem">${esc(line)}</p>`).join('')}` : ''
+    const body = packages.map(p => {
+      const replaced = p.files.filter(f => f[1] === 'replace' || f[1] === 'remove').length
+      const version = p.installed === null ? p.version : fill(strings.previewUpdate, p.installed, p.version)
+      const shownFiles = p.files.length > 200
+        ? [
+            ...p.files.filter(f => f[1] === 'replace' || f[1] === 'remove'),
+            ...p.files.filter(f => f[1] !== 'replace' && f[1] !== 'remove'),
+          ].slice(0, 200)
+        : p.files
+      const hiddenFiles = p.files.length - shownFiles.length
+      return `<div class="v-preview-package">
+        <div class="v-name"><strong data-no-i18n>${esc(p.title)}</strong><span>${esc(version)}</span></div>
+        <p><span>${esc(fill(strings.previewFiles, p.files.length))}</span> · <span>${esc(fill(strings.previewReplaced, replaced))}</span></p>
+        ${p.enabled ? '' : `<p>${strings.previewDisabled}</p>`}
+        ${p.missing.length ? `<p class="mods-problem">${esc(fill(strings.previewMissing, p.missing.join(', ')))}</p>` : ''}
+        <details class="modkit-fold" ${replaced ? 'open' : ''}><summary>${strings.previewDestinations}</summary>
+          <ul class="v-files">${shownFiles.map(([path, action]) => `<li><code>${esc(path)}</code><span class="v-state ${action === 'replace' || action === 'remove' ? 'warn' : 'idle'}">${actions[action] ?? esc(action)}</span></li>`).join('')}${hiddenFiles > 0 ? `<li><span>… and ${hiddenFiles} more files</span></li>` : ''}</ul>
+        </details>
+      </div>`
+    }).join('')
+    return `<section class="v-preview" aria-label="${strings.previewTitle}">
+      <h3>${strings.previewTitle}</h3>
+      ${problems(strings.previewBlocked, blockers)}
+      ${problems(strings.previewConflicts, conflicts)}
+      ${remarks.map(line => `<p>${esc(line)}</p>`).join('')}
+      ${body}
+      <div class="v-preview-actions">
+        <button type="button" class="btn sm ghost" data-action="mods-preview-cancel">${strings.cancel}</button>
+        <button type="button" class="btn sm primary" data-action="mods-preview-confirm" ${locked() || blockers.length ? 'disabled' : ''}>${strings.previewConfirm}</button>
+      </div>
+    </section>`
   }
 
   function compatibility(lock: string): string {
@@ -221,7 +347,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     const auto = data.automatic ?? []
     const ready = auto.filter(p => p[4]).length
     const inventory = [...data.plugins, ...data.scripts]
-    const issues = data.warnings.length
+    const issues = data.warnings.filter(w => !list?.library?.ignored.includes(w)).length
     const summary = issues ? `${issues} to review` : 'No conflicts detected'
     return `<section class="card modkit" aria-label="Native compatibility">
       <div class="modkit-line">
@@ -257,13 +383,17 @@ export function createModsPage(host: ModsHost): ModsPage {
   let query = ''
   let confirm: { op: string, id: string } | undefined
   let working = ''
+  /** The details the player has opened, which a redraw keeps open. */
+  const opened = new Set<string>()
+  /** The settings editor, with what was typed and not saved. */
+  let editor: { id: string, files: IniFile[], drafts: Map<string, string> } | undefined
   const selected = (id: string) => list?.library?.packages.find(p => p.id === id)
   function libraryView(lib: Library, lock: string, rows: string) {
     const { packages, releases, missing } = lib
     const action = (op: string, id: string, label: string, primary = false, disabled = false) =>
       `<button type="button" class="btn sm ${primary ? 'primary' : 'ghost'}" data-work="${op}" data-id="${esc(id)}" ${lock || (disabled ? 'disabled' : '')}>${esc(label)}</button>`
     const enabled = packages.filter(p => p.enabled).length
-    const issues = (list?.compatibility?.warnings.length ?? 0) + packages.filter(p=>p.enabled && missing[p.id]?.length).length
+    const issues = (list?.compatibility?.warnings.filter(w => !lib.ignored.includes(w)).length ?? 0) + packages.filter(p=>p.enabled && missing[p.id]?.length).length
     const off = lib.safe || lib.active === 'Vanilla' || list?.allOff || list?.envOff
     const profile = lib.safe ? 'Safe mode' : list?.allOff || list?.envOff ? 'Mods off' : lib.active || 'Current setup'
     const missingDeps = [...new Set(packages.filter(p=>p.enabled).flatMap(p=>missing[p.id]||[]))]
@@ -274,6 +404,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     const bar = `<div class="v-toolbar">
         <div class="v-count"><strong>${esc(profile)}</strong><span>${off?'No mods on next launch':`${enabled} of ${packages.length} enabled`}</span></div>
         <div class="v-tools">
+          <button type="button" class="btn sm" data-work="undo" title="${esc(lib.undo === null ? strings.undoNothing : fill(strings.undoTitle, lib.undo))}" ${lock || (lib.undo === null ? 'disabled' : '')}>${strings.undo}</button>
           <button type="button" class="btn sm" data-action="mods-refresh" title="Rescan installed files" aria-label="Refresh" ${busy?'disabled':''}>${icons.refresh}</button>
           <button type="button" class="btn sm" data-action="mods-add-folder" ${lock}>${icons.folder} Add folder</button>
           <button type="button" class="btn sm primary" data-action="mods-add" ${lock}>${icons.upload} Install mod</button>
@@ -281,9 +412,9 @@ export function createModsPage(host: ModsHost): ModsPage {
         <nav class="v-nav" aria-label="Mod Manager sections">${sections.map(page).join('')}</nav>`
     const note=(s:string,b='')=>`<div class="v-note"><span>${esc(s)}</span>${b}</div>`
     // Names of mods and files are shown as they are; a caller passes its own words through t().
-    const line=(title:string,meta:string,tools:string,status='',tag='')=>`<div class="v-line" data-match="${esc((title+' '+meta).toLowerCase())}">
+    const line=(title:string,meta:string,tools:string,status='',tag='',below='')=>`<div class="v-line" data-match="${esc((title+' '+meta).toLowerCase())}">
       <div class="v-name"><strong data-no-i18n>${esc(title)}</strong><span data-no-i18n>${esc(meta)}</span></div>
-      <span class="v-state ${tag}">${esc(status)}</span><div class="v-controls">${tools}</div></div>`
+      <span class="v-state ${tag}">${esc(status)}</span><div class="v-controls">${tools}</div>${below}</div>`
     const search=`<label class="v-search"><input type="search" id="v-filter" placeholder="Find a mod or file" aria-label="Search mods" value="${esc(query)}"></label>`
     let head = lib.error ? note(lib.error,action('recover','','Recover')) : ''
     if (host.active?.()) head+=note('Close the game before changing files.')
@@ -309,10 +440,16 @@ export function createModsPage(host: ModsHost): ModsPage {
         const files=[...new Set(Object.keys(p.files).map(f=>f.split('/').pop()))].join(', ')
         const detail=[p.manual?t('Manual'):p.version,files].filter(Boolean).join(' · ')
         const toggle=`<label class="switch"><input type="checkbox" data-vtoggle="${esc(p.id)}" aria-label="Enable ${esc(p.title)}" ${p.enabled?'checked':''} ${lock}><span class="switch-track"></span></label>`
-        const state=!p.enabled?'Disabled':off?'Paused':missingFiles.length?'Missing files':'Enabled'
-        const tools=(p.manual?action('adopt',p.id,'Import'):action('remove',p.id,'Remove'))+toggle
-        return line(p.title,missingFiles.length?t('Needs {0}',missingFiles.join(', ')):detail,tools,state,!p.enabled||off?'idle':missingFiles.length?'warn':'on')
-      }).join('') || ownVise && ' ' || '<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
+        const inside=lib.off_inside.includes(p.id)
+        const lost=(lib.deleted[p.id]||[]).map(f=>f.split('/').pop())
+      const why=lost.length?fill(strings.filesDeletedDetail,[...new Set(lost)].join(', ')):!p.enabled&&lib.broken.includes(p.id)?strings.filesDeletedOff:''
+      const state=!p.enabled?'Disabled':off?'Paused':lost.length?strings.filesDeleted:missingFiles.length?'Missing files':inside?strings.internallyDisabled:'Enabled'
+        const settings=lib.configurable.includes(p.id)?action('ini',p.id,editor?.id===p.id?strings.iniClose:strings.iniOpen):''
+        const tools=(lost.length?action('repair',p.id,strings.repair):'')+settings+(p.manual?action('adopt',p.id,'Import'):'')+(p.manual&&p.enabled?'':action('remove',p.id,'Remove'))+toggle
+        return line(p.title,why||(missingFiles.length?t('Needs {0}',missingFiles.join(', ')):detail),tools,state,!p.enabled||off?'idle':lost.length||missingFiles.length||inside?'warn':'on',rowWarnings(lib,p.id,lock)+rowSettings(p.id,lock))
+      }).join('')
+      body+=lib.marketplace.map(m=>line(m.title,['Marketplace',m.version].filter(Boolean).join(' · '),'<button type="button" class="btn sm ghost" data-tab="Marketplace">Manage</button>',!m.enabled?'Disabled':off?'Paused':'Enabled',!m.enabled||off?'idle':'on')).join('')
+      if (!packages.length && !lib.marketplace.length && !ownVise) body+='<div class="v-empty">Drop a ZIP here or choose Install mod to start your library.</div>'
     } else if(section==='Browse' || section==='Updates') {
       const browse=section==='Browse'
       body=`<div class="v-sub">${search}<button class="btn sm" data-tab="Marketplace">Marketplace</button></div>`
@@ -347,17 +484,23 @@ export function createModsPage(host: ModsHost): ModsPage {
     } else {
       body=note('Order controls apply to native modules in mods/. VISE and ViceHook manage their own plugins.',`<button class="btn sm" data-action="${list?.allOff?'mods-all-on':'mods-all-off'}" ${lock}>${list?.allOff?'Enable mods':'Turn all off'}</button>`)+`<div class="card">${rows}</div>`
     }
-    return `<div class="mods-page v-library" aria-busy="${busy}">${bar}${head}${renderCallouts()}<div class="v-list">${body}<div class="v-empty" id="v-miss" hidden>No matches. Try another name.</div></div>
+    return `<div class="mods-page v-library" aria-busy="${busy}">${bar}${head}${renderCallouts()}${renderPreview()}<div class="v-list">${body}<div class="v-empty" id="v-miss" hidden>No matches. Try another name.</div></div>
       ${dropping?'<div class="mods-drop">Drop to install</div>':''}</div>`
   }
   async function manage(op:string,id='',value='') {
     confirm=undefined
+    pending=undefined
     notes=[]
     working=op==='install'?'Downloading and checking the release…':op==='adopt'?'Recording original files…':'Applying changes…'
     const work=run<InstallReport>('manage_library',{op,id,value,sources:[],overwrite:false},r=>r.list)
     redraw()
     const result=await work
     working=''
+    // What the editor shows is read again after any change.
+    if(result && editor) {
+      if(op==='ini') await openSettings(editor.id)
+      else if(op!=='ignore') editor=undefined
+    }
     if(result){
       notes=result.notes
       if(op==='install'||op==='rollback') section='Installed'
@@ -370,6 +513,12 @@ export function createModsPage(host: ModsHost): ModsPage {
     const input=(key:string)=>(document.getElementById(key) as HTMLInputElement)?.value.trim()||''
     if(!op)return false
     if(op==='page'){section=id;query='';confirm=undefined;redraw();document.getElementById('canvas')?.scrollTo(0,0);return true}
+    if(op==='ini'){
+      if(editor?.id===id){editor=undefined;redraw()}
+      else await openSettings(id)
+      return true
+    }
+    if(op==='ini-save'){await saveSettings(Number(id));return true}
     if(op==='cancel'){confirm=undefined;redraw();return true}
     if(op==='install'||op==='remove'){confirm={op,id};redraw();document.querySelector<HTMLElement>('[data-work="cancel"]')?.focus();return true}
     if(op==='confirm' && confirm)await manage(confirm.op,confirm.id)
@@ -440,6 +589,12 @@ export function createModsPage(host: ModsHost): ModsPage {
     </div>`
   }
 
+  /** Takes mods whose files were all deleted by hand out of the list. Reading the
+   *  list changes nothing, so this is a change of its own. */
+  async function tidy(): Promise<void> {
+    if (!locked() && list?.library?.gone.length) await manage('tidy')
+  }
+
   async function refresh(): Promise<void> {
     const mine = ++request
     try {
@@ -485,7 +640,36 @@ export function createModsPage(host: ModsHost): ModsPage {
   const change = (command: string, args: Record<string, unknown>) =>
     run<ModList>(command, args, next => next)
 
-  async function install(sources: string[], overwrite = false): Promise<void> {
+  /** Shows what picked or dropped sources would do, and waits for a yes. */
+  async function preview(sources: string[]): Promise<void> {
+    if (!sources.length) return
+    if (locked()) {
+      host.notice(busy ? strings.busy : strings.cannotDrop, true)
+      return
+    }
+    pending = undefined
+    notes = []
+    confirm = undefined
+    busy = true
+    working = strings.previewing
+    redraw()
+    const mine = request
+    try {
+      const result = await invoke<Preview>('preview_mods', { config: host.config(), sources })
+      if (mine === request) {
+        section = 'Installed'
+        pending = { sources, preview: result }
+      }
+    } catch (error) {
+      host.notice(error, true)
+    }
+    busy = false
+    working = ''
+    redraw()
+    document.querySelector<HTMLElement>('[data-action="mods-preview-cancel"]')?.focus()
+  }
+
+  async function install(sources: string[]): Promise<void> {
     if (!sources.length) return
     if (locked()) {
       host.notice(busy ? strings.busy : strings.cannotDrop, true)
@@ -494,14 +678,14 @@ export function createModsPage(host: ModsHost): ModsPage {
     pending = undefined
     notes = []
     installing = true
-    const work = run<InstallReport>('manage_library', { op:'add', id:'', value:'', sources, overwrite }, report => report.list)
+    // The preview named what gets replaced, so this is the yes to it.
+    const work = run<InstallReport>('manage_library', { op:'add', id:'', value:'', sources, overwrite: true }, report => report.list)
     redraw()
     const report = await work
     if (!report) return
     section="Installed"; query=""; confirm=undefined
     notes = report.notes
-    if (report.conflicts.length) pending = { sources, conflicts: report.conflicts }
-    else if (report.installed.length) host.notice(fill(strings.added, report.installed.join(', ')))
+    if (report.installed.length) host.notice(fill(strings.added, report.installed.join(', ')))
     else host.notice(strings.nothingAdded)
     redraw()
   }
@@ -518,7 +702,7 @@ export function createModsPage(host: ModsHost): ModsPage {
             { name: strings.filterAll, extensions: [...MOD_FILES, ...SETTINGS_FILES] },
           ],
         })
-    if (chosen) await install(Array.isArray(chosen) ? chosen : [chosen])
+    if (chosen) await preview(Array.isArray(chosen) ? chosen : [chosen])
   }
 
   function setDropping(next: boolean): void {
@@ -536,11 +720,25 @@ export function createModsPage(host: ModsHost): ModsPage {
       setDropping(false)
     } else if (payload.type === 'drop') {
       setDropping(false)
-      if (host.visible()) void install(payload.paths)
+      if (host.visible()) void preview(payload.paths)
     }
   }).catch(error => console.warn('Drag and drop is not available', error))
 
+  // (`toggle` does not bubble.)
+  document.addEventListener('toggle',e=>{
+    const details=e.target
+    if(!(details instanceof HTMLDetailsElement) || !details.dataset.open) return
+    if(details.open) opened.add(details.dataset.open)
+    else opened.delete(details.dataset.open)
+  },true)
   document.addEventListener('input',e=>{
+    const field=e.target
+    if(editor && field instanceof HTMLInputElement && field.dataset.ini){
+      const [f,s]=field.dataset.ini.split(':').map(Number)
+      const setting=editor.files[f]?.settings[s]
+      const words=setting && switchWords(setting)
+      editor.drafts.set(field.dataset.ini, field.type==='checkbox' && words ? words[field.checked?1:0] : field.value)
+    }
     if(e.target instanceof HTMLInputElement && e.target.id==='v-filter'){query=e.target.value;filterLibrary()}
   })
   return {
@@ -551,15 +749,18 @@ export function createModsPage(host: ModsHost): ModsPage {
       if (list?.library?.crashed) section='Diagnostics'
       confirm=undefined
       pending = undefined
+      editor = undefined
       notes = []
       dropping = false
-      void refresh()
+      void refresh().then(tidy)
     },
     reset() {
       confirm=undefined; section="Installed"; query=""
       list = undefined
       failed = undefined
       pending = undefined
+      editor = undefined
+      opened.clear()
       notes = []
       request++
       if (host.visible()) void refresh()
@@ -572,10 +773,10 @@ export function createModsPage(host: ModsHost): ModsPage {
         case 'mods-add-folder':
           await pick(true)
           return true
-        case 'mods-replace':
-          if (pending) await install(pending.sources, true)
+        case 'mods-preview-confirm':
+          if (pending) await install(pending.sources)
           return true
-        case 'mods-replace-cancel':
+        case 'mods-preview-cancel':
           pending = undefined
           redraw()
           return true
@@ -588,6 +789,7 @@ export function createModsPage(host: ModsHost): ModsPage {
           return true
         case 'mods-refresh':
           await refresh()
+          await tidy()
           return true
         case 'mods-all-off':
         case 'mods-all-on':
@@ -611,6 +813,8 @@ export function createModsPage(host: ModsHost): ModsPage {
       return false
     },
     change(input) {
+      // (The `input` listener has it.)
+      if(input.dataset.ini) return true
       if(input.dataset.vise!==undefined){
         confirm={op:'install',id:'vise'};redraw()
         return true

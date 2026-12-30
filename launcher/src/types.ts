@@ -3,7 +3,18 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced' | 'debug'
+export type SettingsTab =
+  | 'graphics'
+  | 'upscaling'
+  | 'raytracing'
+  | 'hdrfx'
+  | 'world'
+  | 'interface'
+  | 'sound'
+  | 'keybinds'
+  | 'game'
+  | 'advanced'
+  | 'debug'
 /** An output of Windows': its name for it, and the one people see. */
 export interface AudioOutput {
   id: string
@@ -30,6 +41,8 @@ export interface LaunchOptions {
   engine: string
   console: string
   resolution: string
+  /** Target monitor index (`"default"` or `"1"`..=`"16"`, passed via `LARP_DISPLAY`). */
+  display: string
   skipIntro: boolean
   fastStartup: boolean
   streamBudget: number | null
@@ -40,6 +53,8 @@ export interface LaunchOptions {
   rainBarriers: string | null
   amdFoliageFix: boolean
   rdna2ShadowFix: boolean
+  fsrFgMotion: boolean
+  waterSparkles: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
@@ -60,6 +75,10 @@ export interface LaunchOptions {
   trophyPlace: string
   trophyVolume: string
   keyboardMouse: boolean
+  /** A combination of controller buttons opens and closes the native menu. Off by default. */
+  padMenu: boolean
+  /** Such as `LB+RB`, or empty. */
+  padMenuChord: string
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
@@ -86,6 +105,10 @@ export interface LaunchOptions {
   mfgUnlocker: string
   /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
   xemfgStandalone: boolean
+  /** OptiScaler v10 + dlssg-to-xefg + Intel XeSS Multi-Frame Generation (2×–6×) for RTX 20/30. */
+  optiscalerXefg: boolean
+  /** Multiplier for OptiScaler + dlssg-to-xefg MFG (2..=6). */
+  optiscalerXefgMultiplier: number
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
   /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
@@ -104,6 +127,7 @@ export interface DiscordRpcConfig {
   clientId: string
   configUrl?: string
   showActivity: boolean
+  showPlaytime?: boolean
 }
 
 export interface DiscordRpcStatus {
@@ -126,7 +150,9 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  language?: string
   discord?: DiscordRpcConfig
+  showPlaytime?: boolean
 }
 
 export interface Definition {
@@ -139,6 +165,15 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface Playtime {
+  totalSeconds: number
+  sessions: number
+  lastPlayedAt: number | null
+  lastSessionSeconds: number
+  activeSessionSeconds: number | null
+  sessionStartedAtMs: number | null
+}
+
 export interface Bootstrap {
   appVersion: string
   config: Config
@@ -146,6 +181,28 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  playtime: Playtime
+  autoPlay?: boolean
+}
+
+export interface ReleaseEntry {
+  tag: string
+  version: string
+  name: string
+  publishedAt: string
+  prerelease: boolean
+  assetUrl: string
+  assetSize: number
+  checksumsUrl: string
+  source: string
+  isCurrent: boolean
+}
+
+export interface LaunchCommandPreview {
+  executable: string
+  args: string[]
+  env: [string, string][]
+  formatted: string
 }
 
 export interface UpdateInfo {
@@ -183,10 +240,20 @@ export interface SupportBundle {
   savedTo: string
 }
 
+export interface MonitorInfo {
+  index: number
+  name: string
+  width: number
+  height: number
+  primary: boolean
+}
+
 export interface Hardware {
   displayWidth: number | null
   displayHeight: number | null
+  monitors: MonitorInfo[]
   gpu: string | null
+  vendorId: number | null
   vramBytes: number | null
   vramBudgetBytes: number | null
   ramBytes: number | null

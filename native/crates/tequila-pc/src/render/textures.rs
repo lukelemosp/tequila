@@ -41,8 +41,9 @@ const PC_FLAGS: u32 = 0xf;
 const LONG: Duration = Duration::from_millis(5);
 /// Frames after which no list uses a texture that was let go.
 const FRAMES: u64 = 6;
-/// So many frames nobody wrote the twins of a depth texture before they may go ([`Textures::trim`]); twice as many each time they came back, up to
-/// this many times twice.
+/// Under pressure, retire unused depth twins sooner on their first stay. Once recreated,
+/// keep the original exponential backoff so recurring writes do not churn allocations.
+const FIRST_IDLE: u64 = 600;
 const IDLE: u64 = 1800;
 const DOUBLED: u32 = 4;
 /// They are looked through once in so many frames, and so many bytes go at a time.
@@ -77,6 +78,63 @@ const REST_START: u64 = 600;
 /// A large target nothing used for so many frames is given back ([`Textures::rest`]), and so often that is looked for.
 const REST_IDLE: u64 = 300;
 const REST_LOOK: u64 = 30;
+
+/// Lock-free ring size for tracking ready-table borrows by `Tex::id`.
+const USED_RING: usize = 8192;
+/// Smaller alias-pool render targets are not worth reclaiming individually.
+pub(super) const COLD_MIN_BYTES: u64 = 1 << 20;
+/// How often cold alias-pool render targets are checked in world play, and per-sweep bounds.
+const COLD_LOOK: u64 = 60;
+const COLD_BATCH_TARGETS: usize = 2;
+const COLD_BATCH_TARGETS_URGENT: usize = 6;
+/// Active world-play rest windows before cold reclamation:
+/// - `< 10 GiB` cards: 1,200 world frames (~40–45 s), or 900 (~30–35 s) when `Pressure::Tight`.
+/// - `>= 10 GiB` cards: 1,800 world frames (~60 s, matching `IDLE`), or 900 when `Pressure::Tight`.
+pub(super) const COLD_REST_TIGHT: u64 = 1200;
+pub(super) const COLD_REST_TIGHT_PRESSURE: u64 = 900;
+pub(super) const COLD_REST_ROOMY: u64 = 1800;
+pub(super) const COLD_REST_ROOMY_PRESSURE: u64 = 900;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColdMode {
+    Off,
+    Auto,
+    Always,
+}
+
+fn cold_mode_of(cold: Option<&str>, guard_on: bool) -> ColdMode {
+    match cold.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => ColdMode::Off,
+        Some("always") => ColdMode::Always,
+        Some("1" | "on" | "true" | "yes" | "auto") => ColdMode::Auto,
+        _ if guard_on => ColdMode::Auto,
+        _ => ColdMode::Off,
+    }
+}
+
+pub(super) fn cold_mode() -> ColdMode {
+    static MODE: OnceLock<ColdMode> = OnceLock::new();
+    *MODE.get_or_init(|| cold_mode_of(std::env::var("LARP_COLD_TARGETS").ok().as_deref(), super::pressure::enabled()))
+}
+
+pub(super) fn cold_base_rest(tight_card: bool, pressure: Pressure) -> u64 {
+    match (tight_card, pressure == Pressure::Tight) {
+        (true, true) => COLD_REST_TIGHT_PRESSURE,
+        (true, false) => COLD_REST_TIGHT,
+        (false, true) => COLD_REST_ROOMY_PRESSURE,
+        (false, false) => COLD_REST_ROOMY,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColdMeta {
+    evicted: bool,
+    tight_card: bool,
+    pinned: bool,
+    returns: u32,
+    soon_returns: u32,
+    evicted_at: u64,
+}
 
 /// `LARP_PC_RENDER_IDLE_TARGETS=1`: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).
 fn asked_to_rest(said: Option<&str>) -> bool {
@@ -319,6 +377,8 @@ impl InPlace {
 /// A texture of ours.
 pub(crate) struct Tex {
     pub(crate) resource: ID3D12Resource,
+    /// At home it is in `DIRECT_QUEUE_COMMON`, not in `COMMON`: a target or depth, where nothing runs but on the graphics queue.
+    pub(crate) near: bool,
     /// Told apart for good (an object's address is used again).
     pub(crate) id: u32,
     /// The title's description it was made from.
@@ -331,23 +391,37 @@ pub(crate) struct Tex {
     pub(crate) planes: u32,
     /// What shaders write in place of a depth texture the title says they write. None: it is no such texture.
     beside: Option<Box<Beside>>,
+    /// What the lamps' ray-traced shadows remember behind an atlas of theirs ([`Textures::lamp_history`]), once it was asked for. None: it is not to
+    /// be had. Changes under the lock of the live textures only, as the twins do.
+    lamps: OnceLock<Option<LampHistory>>,
     /// Memory of the card behind the texture itself ([`Tex::bytes`]).
     own_bytes: u64,
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// Title address of the texture object, and whether it lies in the console alias pool (`system::memory::in_pool`).
+    pub(crate) address: u64,
+    pub(crate) in_alias_pool: bool,
     /// A window has shown it: it stays for good.
     pub(crate) presented: AtomicBool,
-    /// It may be given back when it is idle ([`may_rest`]).
+    /// It may be given back when it is idle ([`may_rest`] or cold alias-pool reclamation).
     pub(crate) rests: bool,
     /// The last frame something used it.
     used: AtomicU64,
+    /// The last active world-play frame something used it.
+    play_used: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Tex {}
 // SAFETY: as above.
 unsafe impl Sync for Tex {}
+
+/// As many 32-bit numbers as a texture has texels. It stays in the layout for unordered access, and goes with the texture.
+struct LampHistory {
+    resource: ID3D12Resource,
+    bytes: u64,
+}
 
 /// The card has no depth texture that shaders write. They write these of the same texels, one for each plane, which lie at home as well; the copies
 /// there and back are made where the engine says who comes next (`layouts.rs`). Between lists the texels are the depth texture's: nothing is lost with
@@ -402,7 +476,9 @@ impl Beside {
 
     /// Nobody was to write them for so long that they may go.
     fn is_idle(&self, now: u64) -> bool {
-        now.saturating_sub(self.used.load(SeqCst)) >= IDLE << self.went.load(Relaxed).min(DOUBLED)
+        let went = self.went.load(Relaxed).min(DOUBLED);
+        let wait = if went == 0 { FIRST_IDLE } else { IDLE << went };
+        now.saturating_sub(self.used.load(SeqCst)) >= wait
     }
 }
 
@@ -435,9 +511,15 @@ impl Tex {
         self.beside.as_ref()?.twins()
     }
 
-    /// Memory of the card behind it and its twins.
+    /// Memory of the card behind it, its twins and its history.
     pub(crate) fn bytes(&self) -> u64 {
-        self.own_bytes + self.beside.as_ref().map_or(0, |b| b.bytes())
+        let lamps = self.lamps.get().and_then(Option::as_ref).map_or(0, |h| h.bytes);
+        self.own_bytes + self.beside.as_ref().map_or(0, |b| b.bytes()) + lamps
+    }
+
+    /// What the lamps' shadows remember behind it, if they ever wrote it.
+    pub(super) fn lamp_history(&self) -> Option<&ID3D12Resource> {
+        self.lamps.get()?.as_ref().map(|h| &h.resource)
     }
 
     /// The texture a view for shaders is of, whose plane is `plane`. `None`: what they would write is not there.
@@ -675,6 +757,8 @@ impl Tex {
 struct Cards {
     /// Of [`STAND_INS`]: whether the other one is needed.
     stand_in: [bool; 3],
+    /// See [`Textures::on_one_queue`].
+    one_queue: bool,
     device: ID3D12Device10,
     share_casts: bool,
     sizes: AllocationSizes,
@@ -701,6 +785,7 @@ fn description(title: &Shape, format: u32, flags: u32) -> D3D12_RESOURCE_DESC1 {
 fn committed(
     device: &ID3D12Device10,
     desc: &D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
     list: &[DXGI_FORMAT],
     clear: Option<&D3D12_CLEAR_VALUE>,
     ahead: bool,
@@ -714,7 +799,7 @@ fn committed(
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 D3D12_HEAP_FLAG_NONE,
                 desc,
-                D3D12_BARRIER_LAYOUT_COMMON,
+                layout,
                 value.map(std::ptr::from_ref),
                 None,
                 (!list.is_empty()).then_some(list),
@@ -755,8 +840,8 @@ struct Copies {
 }
 
 impl Copies {
-    fn budget(pressure: Pressure, short: bool) -> u64 {
-        if short { 0 } else if pressure == Pressure::Normal { 8 << 20 } else { 2 << 20 }
+    fn budget(pressure: Pressure, full: bool) -> u64 {
+        if full { 0 } else if pressure == Pressure::Normal { 8 << 20 } else { 2 << 20 }
     }
 
     fn new(device: ID3D12Device10, share_casts: bool) -> Option<Self> {
@@ -765,7 +850,7 @@ impl Copies {
         let (requests, receive) = sync_channel::<(D3D12_RESOURCE_DESC1, u64)>(16);
         let (pool, count) = (ready.clone(), made.clone());
         let work = move || {
-            let budget = || Self::budget(limit::pressure(), card::short());
+            let budget = || Self::budget(limit::pressure(), limit::copies_full());
             let mut held = 0;
             loop {
                 let request = if held == 0 {
@@ -794,7 +879,7 @@ impl Copies {
                     if pool.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| s.desc == desc).count() >= 3 {
                         break;
                     }
-                    let resource = match committed(&device, &desc, &casts, None, true) {
+                    let resource = match committed(&device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &casts, None, true) {
                         Ok(Some(resource)) => resource,
                         other => {
                             tracing::warn!("PC renderer: could not make a copy destination ahead: {other:?}");
@@ -827,7 +912,7 @@ impl Copies {
     }
 
     fn request(&self, desc: D3D12_RESOURCE_DESC1, bytes: u64) {
-        if (1..=1 << 20).contains(&bytes) && !card::short() && let Some(send) = &self.requests {
+        if (1..=1 << 20).contains(&bytes) && !limit::copies_full() && let Some(send) = &self.requests {
             // A full queue loses only a prediction. The recorder never waits for the worker.
             let _ = send.try_send((desc, bytes));
         }
@@ -997,7 +1082,7 @@ struct Held {
 /// Only the final D3D releases can stall in VidMm. Keep neither a texture reference
 /// nor any of the renderer's locks while the driver gives the memory back.
 enum Release {
-    Resources(Vec<(ID3D12Resource, Option<Arc<Twins>>)>),
+    Resources(Vec<(ID3D12Resource, Option<Arc<Twins>>, Option<LampHistory>)>),
     Twins(Vec<Arc<Twins>>),
     Drain(SyncSender<()>),
 }
@@ -1035,8 +1120,8 @@ impl TextureDrops {
         // End weak lookups (overlap, RR) on the usual frame. If a view still owns
         // the texture, it keeps the resource and both twins just as before.
         let resources: Vec<_> = done.into_iter()
-            .filter_map(|g| Arc::into_inner(g.tex).map(|t| (t.twins(), t.resource)))
-            .map(|(twins, resource)| (resource, twins))
+            .filter_map(|g| Arc::into_inner(g.tex).map(|t| (t.twins(), t.lamps.into_inner().flatten(), t.resource)))
+            .map(|(twins, history, resource)| (resource, twins, history))
             .collect();
         if !resources.is_empty() {
             self.hand(Release::Resources(resources));
@@ -1083,8 +1168,9 @@ pub(crate) struct Textures {
     /// None when disabled or when making test textures unrelated to the engine.
     trackers: Option<usize>,
     live: RwLock<Live>,
-    /// Objects of textures the card writes, by the address of their memory: the last that was made there.
+    /// Objects of textures the card writes, by the address of their memory: the last that was made there, and the reverse map.
     targets: RwLock<Map<u64, usize>>,
+    address_of: RwLock<Map<usize, u64>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
     copied: RwLock<Map<u64, usize>>,
     next: AtomicU32,
@@ -1108,6 +1194,14 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    /// Monotonic counter of rendered 3D world frames (paused in menus and loading screens).
+    play_frame: AtomicU64,
+    /// Lock-free table of `play_frame` stamps indexed by `tex.id % USED_RING` for ready-table borrows.
+    used_by_id: Box<[AtomicU64]>,
+    /// Per-object backoff and recurrence-pinning state for cold alias-pool target reclamation.
+    cold_meta: Mutex<Map<usize, ColdMeta>>,
+    #[cfg(test)]
+    test_alias_objects: Mutex<HashSet<usize>>,
     /// Opted in ([`asked_to_rest`]).
     pub(crate) rest_targets: bool,
     /// Those that may be given back when idle, by their objects.
@@ -1137,6 +1231,11 @@ pub(crate) struct Counts {
     /// Given back because they were idle, and their bytes.
     pub(crate) rested: AtomicU64,
     pub(crate) rested_bytes: AtomicU64,
+    /// Reclaimed cold alias-pool targets, their bytes, rebirths, and recurring targets pinned after rebirth.
+    pub(crate) cold_evicted: AtomicU64,
+    pub(crate) cold_evicted_bytes: AtomicU64,
+    pub(crate) cold_returned: AtomicU64,
+    pub(crate) cold_pinned: AtomicU64,
     /// Depth textures that got twins, those of them that got them again, and those that got none for want of memory.
     pub(crate) twins: AtomicU64,
     twins_again: AtomicU64,
@@ -1205,11 +1304,12 @@ impl Textures {
         let share_casts = on("LARP_PC_TEXTURES_CASTS");
         let copies = if on("LARP_PC_TEX_HITCH_OPT") { Copies::new(device.clone(), share_casts) } else { None };
         Ok(Textures {
-            cards: Cards { stand_in, device, share_casts, sizes: AllocationSizes::default(), copies },
+            cards: Cards { stand_in, one_queue: false, device, share_casts, sizes: AllocationSizes::default(), copies },
             opt2: on("LARP_PC_TEXTURES_OPT2"),
             trackers: None,
             live: RwLock::new(Live { by_object: Map::default(), index: on("LARP_PC_TEXTURES_INDEX").then(Index::default) }),
             targets: RwLock::default(),
+            address_of: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
             wrote: Mutex::default(),
@@ -1225,6 +1325,11 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            play_frame: AtomicU64::new(1),
+            used_by_id: (0..USED_RING).map(|_| AtomicU64::new(0)).collect(),
+            cold_meta: Mutex::default(),
+            #[cfg(test)]
+            test_alias_objects: Mutex::default(),
             rest_targets: asked_to_rest(std::env::var("LARP_PC_RENDER_IDLE_TARGETS").ok().as_deref()),
             resting: Mutex::default(),
             rested: OnceLock::new(),
@@ -1329,9 +1434,12 @@ impl Textures {
             (Cow::default(), Cow::default())
         };
         let desc = |format: u32, flags: u32| description(&title, format, flags);
+        // (Not the twins of depth, which are neither.)
+        let near = |flags: u32| self.cards.one_queue && flags & (TARGET | DEPTH) != 0;
         let create = |format, flags, list: &[DXGI_FORMAT]| {
             let cv = value.and_then(|v| clear_format(format, flags, list).map(|fmt| D3D12_CLEAR_VALUE { Format: fmt, Anonymous: v }));
-            committed(&self.cards.device, &desc(format, flags), list, cv.as_ref(), false)
+            let layout = if near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
+            committed(&self.cards.device, &desc(format, flags), layout, list, cv.as_ref(), false)
         };
         let copies = self.cards.copies.as_ref().filter(|_| flags == 0 && title.samples == 1);
         let original = desc(format, flags);
@@ -1389,6 +1497,7 @@ impl Textures {
         super::listing::made(id, title.width, title.height, format);
         let tex = Tex {
             resource,
+            near: near(flags),
             id,
             title: Shape { mips, ..title },
             format: used,
@@ -1396,18 +1505,29 @@ impl Textures {
             flags,
             planes,
             beside,
+            lamps: OnceLock::new(),
             own_bytes,
             in_place: None,
             laid: 0,
+            address: 0,
+            in_alias_pool: false,
             presented: AtomicBool::new(false),
             rests: false,
             used: AtomicU64::new(0),
+            play_used: AtomicU64::new(self.play_frame.load(Relaxed)),
         };
         self.name(&tex, std::iter::once(&tex.resource));
         if let Some(twins) = tex.twins() {
             self.name(&tex, twins.all());
         }
         Ok(tex)
+    }
+
+    /// `one`: everything that uses these textures runs on the graphics queue. Targets and depth then rest in its own layout ([`Tex::near`]): on an
+    /// RX 6600 it takes 1 to 4 us to put one of 2560x1440 there and take it back, and 47 to 51 us by way of `COMMON` (`barriers_cost.rs`).
+    pub(crate) fn on_one_queue(mut self, one: bool) -> Textures {
+        self.cards.one_queue = one;
+        self
     }
 
     /// Names resources of a texture, for whoever looks for what was lost with the card.
@@ -1449,17 +1569,83 @@ impl Textures {
         for (plane, twin) in twins.planes.iter_mut().enumerate().take(planes as usize) {
             let format = family(twin_format(format, plane as u32));
             let desc = description(title, format, UNORDERED);
-            let made = card::again(|| committed(&self.cards.device, &desc, &[], None, false), || self.give_back());
+            let made = card::again(|| committed(&self.cards.device, &desc, D3D12_BARRIER_LAYOUT_COMMON, &[], None, false), || self.give_back());
             *twin = Some(made.map_err(|e| e.to_string()).and_then(|r| r.ok_or("nothing came back".into())).map_err(|e| format!("{title:?}, the one shaders write: {e}"))?);
             twins.bytes += self.size(title, format, UNORDERED);
         }
         Ok(twins)
     }
 
+    /// What the lamps' ray-traced shadows remember behind their atlas `t`, made when they first write it. None: it was not to be had, or the engine gave
+    /// the texture up. (A frame without it is only noisier.)
+    pub(super) fn lamp_history<'a>(&self, t: &'a Tex) -> Option<&'a ID3D12Resource> {
+        if t.lamps.get().is_none() {
+            self.remember(t);
+        }
+        t.lamp_history()
+    }
+
+    #[cold]
+    fn remember(&self, t: &Tex) {
+        /// An atlas is a few MiB. What is so much larger is none.
+        const MOST: u64 = 64 << 20;
+        let format = DXGI_FORMAT_R32_UINT.0 as u32;
+        let title = Shape { mips: 1, ..t.title };
+        let bytes = self.size(&title, format, UNORDERED);
+        let history = if bytes > MOST { None } else { self.make_history(&title, format).map(|resource| LampHistory { resource, bytes }) };
+        let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+        let is_live = match &live.index {
+            Some(index) => index.objects.contains_key(&t.id),
+            None => live.by_object.values().any(|l| l.id == t.id),
+        };
+        // (Another recorder may have been faster, or the engine gave the texture up: its bytes stay what they are then.)
+        if !is_live || t.lamps.get().is_some() {
+            return;
+        }
+        if let Some(h) = &history {
+            self.name(t, std::iter::once(&h.resource));
+            self.counts.bytes.fetch_add(h.bytes, Relaxed);
+            if let Some(index) = &mut live.index {
+                index.bytes += h.bytes;
+            }
+        }
+        _ = t.lamps.set(history);
+    }
+
+    /// (Fresh from the system it is all noughts, which is no frame's.)
+    fn make_history(&self, title: &Shape, format: u32) -> Option<ID3D12Resource> {
+        let desc = description(title, format, UNORDERED);
+        let make = || {
+            let mut resource = None;
+            // SAFETY: the description lives through creation.
+            unsafe {
+                self.cards.device.CreateCommittedResource3(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    None,
+                    None,
+                    None,
+                    &mut resource,
+                )
+            }
+            .map(|()| resource)
+        };
+        match card::again(make, || self.give_back()) {
+            Ok(resource) => resource,
+            Err(why) => {
+                self.failure(format!("{title:?}, what the lamps' shadows remember: {why}"));
+                None
+            }
+        }
+    }
+
     /// Shaders are to write `t`, the texture of `object`, from here on: what they write in place of a depth texture is made now if it is not there, and
     /// the views of it are written, before anybody says a word about it to the card. `false`: they cannot write it.
     #[inline]
     pub(crate) fn to_write(&self, object: usize, t: &Arc<Tex>) -> bool {
+        self.used(t);
         let Some(b) = &t.beside else { return t.flags & UNORDERED != 0 };
         // (In this order: [`Self::evict`] looks at the two the other way round, so one of us sees the other.)
         b.used.store(self.frame.load(Relaxed), SeqCst);
@@ -1713,9 +1899,26 @@ impl Textures {
         match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
+                let address = self.address_of.read().unwrap_or_else(|e| e.into_inner()).get(&object).copied().unwrap_or(0);
+                let in_pool = (address != 0 && !super::files::is_handle(address) && crate::system::memory::in_pool(address)) || {
+                    #[cfg(test)]
+                    {
+                        self.test_alias_objects.lock().unwrap_or_else(|e| e.into_inner()).contains(&object)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                t.address = address;
+                t.in_alias_pool = in_pool;
                 let now = self.frame.load(Relaxed);
-                t.rests = self.rest_targets && may_rest(&t.title, t.in_place.is_some(), now);
+                let now_play = self.play_frame.load(Relaxed);
+                let idle_4k = self.rest_targets && may_rest(&t.title, t.in_place.is_some(), now);
+                let cold_eligible = in_pool && t.in_place.is_none() && t.own_bytes >= COLD_MIN_BYTES && cold_mode() != ColdMode::Off;
+                t.rests = idle_4k || cold_eligible;
                 t.used = AtomicU64::new(now);
+                t.play_used = AtomicU64::new(now_play);
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
@@ -1729,13 +1932,33 @@ impl Textures {
                     }
                     Published::New { replaced } => replaced,
                 };
+                if cold_eligible {
+                    let mut all_meta = self.cold_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(meta) = all_meta.get_mut(&object)
+                        && meta.evicted
+                    {
+                        meta.evicted = false;
+                        meta.returns = meta.returns.saturating_add(1);
+                        let tight_card = meta.tight_card;
+                        let base = cold_base_rest(tight_card, Pressure::Normal);
+                        if now_play.saturating_sub(meta.evicted_at) < base.saturating_mul(2) {
+                            meta.soon_returns = meta.soon_returns.saturating_add(1);
+                        }
+                        let should_pin = meta.soon_returns >= 1 || meta.returns >= 2;
+                        if should_pin && !meta.pinned {
+                            meta.pinned = true;
+                            self.counts.cold_pinned.fetch_add(1, Relaxed);
+                        }
+                        self.counts.cold_returned.fetch_add(1, Relaxed);
+                    }
+                }
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
                 if let Some(before) = before {
                     self.counts.again.fetch_add(1, Relaxed);
                     self.retire(before);
                 }
-                if t.rests {
+                if idle_4k {
                     self.resting.lock().unwrap_or_else(|e| e.into_inner()).push((object, Arc::downgrade(&t)));
                 }
                 if let Some(tell) = self.born.get() {
@@ -1755,6 +1978,7 @@ impl Textures {
     pub(crate) fn made_at(&self, address: u64, object: usize) {
         if address != 0 {
             self.targets.write().unwrap_or_else(|e| e.into_inner()).insert(address, object);
+            self.address_of.write().unwrap_or_else(|e| e.into_inner()).insert(object, address);
         }
     }
     /// The last one it made there, for a view that names it by the address.
@@ -1776,6 +2000,8 @@ impl Textures {
         if let Some(id) = self.id_of(object) {
             self.released(object, id);
         }
+        self.address_of.write().unwrap_or_else(|e| e.into_inner()).remove(&object);
+        self.cold_meta.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
     }
 
     fn forget_address(&self, object: usize, address: u64) {
@@ -2071,6 +2297,157 @@ impl Textures {
         if t.used.load(Relaxed) != now {
             t.used.store(now, Relaxed);
         }
+        let play = self.play_frame.load(Relaxed);
+        if t.play_used.load(Relaxed) != play {
+            t.play_used.store(play, Relaxed);
+        }
+    }
+
+    /// Lock-free touch from ready-table borrows (`Views::write_entry`) where only `Tex::id` is at hand.
+    #[inline]
+    pub(crate) fn touch_id(&self, id: u32) {
+        if id != 0 {
+            let play = self.play_frame.load(Relaxed);
+            let slot = &self.used_by_id[(id as usize) & (USED_RING - 1)];
+            if slot.load(Relaxed) != play {
+                slot.store(play, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn last_touched(&self, t: &Tex) -> u64 {
+        t.play_used.load(Relaxed).max(self.used_by_id[(t.id as usize) & (USED_RING - 1)].load(Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_alias_object_for_test(&self, object: usize) {
+        self.test_alias_objects.lock().unwrap_or_else(|e| e.into_inner()).insert(object);
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_play_frame(&self, delta: u64) {
+        self.play_frame.fetch_add(delta, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reclaim_cold_for_test(&self, tight_card: bool) -> u64 {
+        self.reclaim_cold_with(true, tight_card, Pressure::Normal, false)
+    }
+
+    /// Reclaims cold alias-pool render targets (`in_pool`, `>= 1 MiB`) back to `NULL` views and `Unborn`
+    /// entries when VRAM exceeds the card tier's high-water mark, pinning recurring gameplay targets so
+    /// steady-state play avoids repeated `CreateCommittedResource3` rebirth hitches.
+    fn reclaim_cold_alias(&self) -> u64 {
+        let mode = cold_mode();
+        if mode == ColdMode::Off {
+            return 0;
+        }
+        let dedicated = card::get().map_or(0, |c| c.memory);
+        let [used, room] = {
+            let seen = card::seen();
+            if seen[1] != 0 { seen } else { card::memory_used().unwrap_or([0, 0]) }
+        };
+        let tight_card = super::pressure::is_tight_card(dedicated, room);
+        let pressure = limit::pressure();
+        let short = card::short();
+        if mode != ColdMode::Always {
+            if room == 0 && !short && pressure != Pressure::Tight {
+                return 0;
+            }
+            let (_, target) = super::pressure::target_for(room, dedicated);
+            let high_water_pct = if tight_card { 88 } else { 90 };
+            let high_water = target.saturating_mul(high_water_pct) / 100;
+            if !short && pressure != Pressure::Tight && used < high_water {
+                return 0;
+            }
+        }
+        self.reclaim_cold_with(mode == ColdMode::Always, tight_card, pressure, short)
+    }
+
+    fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool) -> u64 {
+        let batch_limit = if force || short { COLD_BATCH_TARGETS_URGENT } else { COLD_BATCH_TARGETS };
+        let (cap_bytes, mut excess) = if force || short {
+            (128 << 20, u64::MAX)
+        } else if pressure == Pressure::Tight {
+            (64 << 20, u64::MAX)
+        } else {
+            let dedicated = card::get().map_or(0, |c| c.memory);
+            let [used, room] = {
+                let seen = card::seen();
+                if seen[1] != 0 { seen } else { card::memory_used().unwrap_or([0, 0]) }
+            };
+            let (_, target) = super::pressure::target_for(room, dedicated);
+            let high_water = target.saturating_mul(if tight_card { 88 } else { 90 }) / 100;
+            let over = used >= target;
+            (if over { 64 << 20 } else { 32 << 20 }, used.saturating_sub(high_water).max(COLD_MIN_BYTES))
+        };
+        let now_play = self.play_frame.load(Relaxed);
+        let base_rest = cold_base_rest(tight_card, pressure);
+        let mut candidates: Vec<(usize, Arc<Tex>, u64, u64)> = {
+            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+            let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+            let meta = self.cold_meta.lock().unwrap_or_else(|e| e.into_inner());
+            live.by_object
+                .iter()
+                .filter_map(|(&object, t)| {
+                    if !t.in_alias_pool || t.in_place.is_some() || t.presented.load(Relaxed) {
+                        return None;
+                    }
+                    let bytes = t.bytes();
+                    if bytes < COLD_MIN_BYTES || (t.address != 0 && copied.get(&t.address) == Some(&object)) {
+                        return None;
+                    }
+                    let m = meta.get(&object).copied().unwrap_or_default();
+                    if m.pinned && !short {
+                        return None;
+                    }
+                    let rest_needed = base_rest << m.returns.min(3);
+                    let touched = self.last_touched(t);
+                    (now_play.saturating_sub(touched) >= rest_needed).then_some((object, t.clone(), bytes, now_play.saturating_sub(rest_needed)))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.2), c.0));
+        let (mut freed, mut count) = (0u64, 0usize);
+        for (object, candidate, bytes, max_touched) in candidates {
+            if freed >= cap_bytes || excess == 0 || count >= batch_limit {
+                break;
+            }
+            let evicted = {
+                let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+                let still_cold = live
+                    .by_object
+                    .get(&object)
+                    .is_some_and(|t| t.id == candidate.id && !t.presented.load(Relaxed) && self.last_touched(t) <= max_touched);
+                if !still_cold {
+                    continue;
+                }
+                let Some(t) = live.remove(object, candidate.id, self.opt2) else { continue };
+                t
+            };
+            {
+                let mut meta = self.cold_meta.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = meta.entry(object).or_default();
+                entry.evicted = true;
+                entry.tight_card = tight_card;
+                entry.evicted_at = now_play;
+            }
+            let actual = evicted.bytes();
+            self.counts.cold_evicted.fetch_add(1, Relaxed);
+            self.counts.cold_evicted_bytes.fetch_add(actual, Relaxed);
+            if let Some(tell) = self.rested.get() {
+                tell(object);
+            }
+            self.retire(evicted);
+            freed = freed.saturating_add(actual);
+            excess = excess.saturating_sub(bytes);
+            count += 1;
+        }
+        freed
     }
 
     /// Whether the object's texture is still the one with this number. (No use of it.)
@@ -2146,6 +2523,10 @@ impl Textures {
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        let in_world = super::frames::in_world_now();
+        if in_world {
+            self.play_frame.fetch_add(1, Relaxed);
+        }
         let mut done = Vec::new();
         let mut bytes = 0;
         {
@@ -2198,6 +2579,9 @@ impl Textures {
         self.trim(now, limit::pressure());
         if now % REST_LOOK == 0 {
             self.rest(now);
+        }
+        if in_world && now.is_multiple_of(COLD_LOOK) {
+            self.reclaim_cold_alias();
         }
     }
 
@@ -2263,7 +2647,7 @@ impl Textures {
         let held: Vec<_> = self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|h| h.tex.upgrade()).collect();
         let held_bytes: u64 = held.iter().map(|t| t.bytes()).sum();
         format!(
-            "textures: {there} there with {} MiB; {} given back as idle with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB; {} given back as idle with {} MiB; {} cold-reclaimed with {} MiB ({} reborn, {} pinned); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); live flags (overlap): {targets} targets, {depth} depth, {unordered} UAV; {twins} extra planes, {in_place} in place; {} MiB retired, {} allocation queries reused{ahead}; \
              twins: {have} of {may} depth ones shaders may write have theirs, twins_mib {} ({} made again, {} refused; {} evicted with {} MiB, {} MiB of them on their way); \
@@ -2271,6 +2655,10 @@ impl Textures {
             bytes >> 20,
             c.rested.load(Relaxed),
             c.rested_bytes.load(Relaxed) >> 20,
+            c.cold_evicted.load(Relaxed),
+            c.cold_evicted_bytes.load(Relaxed) >> 20,
+            c.cold_returned.load(Relaxed),
+            c.cold_pinned.load(Relaxed),
             c.made.load(Relaxed),
             c.again.load(Relaxed),
             c.released.load(Relaxed),
@@ -2673,7 +3061,7 @@ mod tests {
         for _ in 0..2 {
             let tex = all.make(Shape::of(&shape)).unwrap();
             watch_release(&tex.resource, &send);
-            drops.send.send(Release::Resources(vec![(tex.resource, None)])).unwrap();
+            drops.send.send(Release::Resources(vec![(tex.resource, None, None)])).unwrap();
         }
         watch_release(&all.of(1, &shape).unwrap().resource, &send);
         all.let_go(1, 0);
@@ -3331,13 +3719,13 @@ mod tests {
             watch_release(&a.viewed(true, 0).unwrap(), &send);
 
             // Too early, not short enough, between two looks.
-            at(IDLE - LOOKS, Pressure::Tight);
-            at(IDLE, Pressure::Normal);
-            at(IDLE, Pressure::Small);
-            at(IDLE + 1, Pressure::Tight);
+            at(FIRST_IDLE - LOOKS, Pressure::Tight);
+            at(FIRST_IDLE, Pressure::Normal);
+            at(FIRST_IDLE, Pressure::Small);
+            at(FIRST_IDLE + 1, Pressure::Tight);
             assert_eq!((said(), all.bytes_there()), (vec![], 2 * both));
             // The first one's go. Nobody wrote the other's for a little less.
-            at(IDLE, Pressure::Tight);
+            at(FIRST_IDLE, Pressure::Tight);
             assert_eq!(said(), [1]);
             assert!(a.twins().is_none() && b.twins().is_some() && Arc::ptr_eq(&a, &all.get(1).unwrap()));
             assert_eq!((a.bytes(), all.bytes_there(), all.counts.given_up.load(Relaxed)), (own, own + both, both - own));
@@ -3354,9 +3742,11 @@ mod tests {
             all.frame.store(2 * IDLE, Relaxed);
             assert!(all.to_write(1, &a) && all.to_write(1, &a) && all.to_write(2, &b));
             assert_eq!((said(), all.bytes_there(), all.counts.twins_again.load(Relaxed)), (vec![1], 2 * both, 1));
-            // They stay twice as long, the other's do not.
+            // Recreated twins keep the original 2 * IDLE wait.
             at(3 * IDLE, Pressure::Tight);
             assert_eq!((said(), a.twins().is_some()), (vec![2], true));
+            at(4 * IDLE - LOOKS, Pressure::Tight);
+            assert!(a.twins().is_some());
             at(4 * IDLE, Pressure::Tight);
             assert_eq!((said(), all.bytes_there()), (vec![1], 2 * own));
             assert_eq!(all.counts.bytes.load(Relaxed) - all.counts.given_up.load(Relaxed), all.bytes_there());
@@ -3515,6 +3905,14 @@ mod tests {
         }
         assert!(asked_to_rest(Some("1")) && asked_to_rest(Some("on")) && asked_to_rest(Some(" true ")));
         assert!(!asked_to_rest(None) && !asked_to_rest(Some("")) && !asked_to_rest(Some("0")) && !asked_to_rest(Some(" 0 ")));
+        assert_eq!(cold_mode_of(None, true), ColdMode::Auto);
+        assert_eq!(cold_mode_of(None, false), ColdMode::Off);
+        assert_eq!(cold_mode_of(Some("always"), false), ColdMode::Always);
+        assert_eq!(cold_mode_of(Some("0"), true), ColdMode::Off);
+        assert_eq!(cold_base_rest(true, Pressure::Normal), COLD_REST_TIGHT);
+        assert_eq!(cold_base_rest(true, Pressure::Tight), COLD_REST_TIGHT_PRESSURE);
+        assert_eq!(cold_base_rest(false, Pressure::Normal), COLD_REST_ROOMY);
+        assert_eq!(cold_base_rest(false, Pressure::Tight), COLD_REST_ROOMY_PRESSURE);
     }
 
     fn cases_first() -> [u32; 14] {

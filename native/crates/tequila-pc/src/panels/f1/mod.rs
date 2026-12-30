@@ -192,6 +192,7 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
     if opt.def.target == Target::Language {
         let tag = to.map(|i| opt.def.choices[i].text);
         i18n::set_language(tag);
+        tequila_overlay::overlay::clear_perf_caches();
         if keep {
             menu::set_value(s, key, tag);
         }
@@ -274,7 +275,7 @@ fn menu_value(settings: &Path, key: &str) -> Option<String> {
 }
 
 /// Keys of the settings file that are no option of the menu.
-const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "pad_menu", "pad_menu_chord"];
 
 /// Writes a file's text, through a new one put in its place.
 /// The settings' file as it is now, before the menu puts lines of its own into it: `crate::settings` writes it too. `false`: it could not be read, and

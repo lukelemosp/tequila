@@ -83,11 +83,13 @@ fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
     const MIB: u64 = 1 << 20;
     assert!(windows_cache_healthy(0, 0));
     assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
-    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    // (A whole one, after a complete preparation of 121,211 pipelines.)
+    assert!(windows_cache_healthy(342 * MIB, 3788 * MIB));
     assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    assert!(!windows_cache_healthy(60 * MIB, 3715 * MIB));
     let code = 4000 * MIB;
-    assert!(windows_cache_healthy(code / 4, code));
-    assert!(!windows_cache_healthy(code / 4 - 1, code));
+    assert!(windows_cache_healthy(code / WHOLE_CACHE_PART, code));
+    assert!(!windows_cache_healthy(code / WHOLE_CACHE_PART - 1, code));
 }
 
 #[test]
@@ -225,9 +227,10 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
             assert_eq!(on_compiler[1], "wake", "cache policy must precede the first compiler wake");
             match mode.as_str() {
                 "auto" => {
-                    assert_eq!(events[0].0, "wake");
-                    assert_ne!(events[0].1, compiler);
-                    assert_eq!(events.len(), 3);
+                    let on_probe: Vec<_> = events.iter().take_while(|(_, id)| *id != compiler).map(|&(op, _)| op).collect();
+                    let expected: &[&str] = if finished.is_some() { &["disable", "wake"] } else { &["disable", "wake", "enable"] };
+                    assert_eq!(on_probe, expected, "the driver's own file is off before the probe wakes the driver");
+                    assert_eq!(events.len(), on_probe.len() + 2);
                     assert_eq!(on_compiler[0], if finished.is_some() { "disable" } else { "keep" });
                 }
                 "rollback" | "keep" => assert_eq!(events, [("keep", compiler), ("wake", compiler)]),

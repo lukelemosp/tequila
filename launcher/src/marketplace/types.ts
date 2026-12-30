@@ -29,6 +29,12 @@ export interface ProbeResult {
   sample: string[]
 }
 
+export interface DefaultSourcesReport {
+  added: Source[]
+  skipped: number
+  errors: string[]
+}
+
 export interface MarketplaceMod {
   /** `<source>-<mod>` */
   key: string

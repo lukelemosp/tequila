@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host_pads};
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
+use crate::create_tap::CreateTap;
 use crate::hotkeys::{Hotkeys, OURS};
 use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, merged, stand_in, with_keys};
 use crate::pad_bindings::Router;
@@ -178,6 +179,24 @@ impl Given {
             self.keyboard.remove(ENTER);
         }
     }
+
+    /// Takes what a wrapper in the shim's own tables made of `published` (this frame's pad and keys together) and of the keyboard.
+    /// What it left as it was stays where it came from, so the keys' pad keeps counting as typed.
+    fn take_wrapped(&mut self, published: PadState, (keyboard, pad): (Option<Keys>, Option<PadState>)) {
+        // (The shim neither shows a mod our own buttons nor takes them from one.)
+        let ours = published.buttons & crate::pad::OURS;
+        if let Some(pad) = pad
+            && pad != (PadState { buttons: published.buttons & !crate::pad::OURS, ..published })
+        {
+            self.pad = PadState { buttons: pad.buttons | ours, ..pad };
+            self.typed = PadState::REST;
+        }
+        if let Some(keyboard) = keyboard
+            && keyboard != self.keyboard
+        {
+            self.keyboard = keyboard.without(keys::MOUSE);
+        }
+    }
 }
 
 /// The presses that confirm, from one frame to the next.
@@ -241,8 +260,13 @@ struct Reader {
     hotkeys: Hotkeys,
     bound: Router,
     gate: Gate,
+    create: CreateTap,
+    /// Create pressed alone is the game's View.
+    create_is_view: bool,
     /// A combination of the pad opens our menu. (One that is open it always closes.)
     opens: bool,
+    /// The menu waits for a combination.
+    captures: &'static AtomicBool,
     buttons: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
@@ -280,7 +304,10 @@ impl Reader {
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
             gate: Gate::default(),
+            create: CreateTap::default(),
+            create_is_view: crate::create_tap::wanted(),
             opens: crate::chord_gate::wanted(),
+            captures: &crate::hotkeys::CAPTURING,
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
@@ -341,12 +368,25 @@ impl Reader {
     /// What the pads' buttons do that is not the game's, and what is left of them for it or for a panel of ours (`out`).
     fn asks(&mut self, out: bool, mut pad: PadState, now: Instant) -> (PadState, Vec<Asked>) {
         let mut asked = Vec::new();
+        // (The pad goes to our menu as it is; the game has nothing of it while the menu is open.)
+        if self.captures.load(Relaxed) {
+            self.hotkeys.pass(&pad);
+            (self.bound, self.gate) = (Router::default(), Gate::default());
+            return (pad, asked);
+        }
+        let raw = pad.buttons;
         self.hotkeys.step(&mut pad, &mut asked);
         self.bound.turn(&mut pad, out, now, &mut asked);
         if !(self.opens || out) {
             self.gate = Gate::default();
         } else if self.gate.step(&mut pad, now) {
             asked.push(Asked::Menu);
+        }
+        if self.create_is_view {
+            if out || !asked.is_empty() {
+                self.create.spend();
+            }
+            self.create.step(raw, &mut pad, now);
         }
         pad.buttons &= !OURS;
         let shortcut = self.camera.as_mut().is_some_and(|(_, camera)| camera.take());
@@ -464,6 +504,10 @@ pub(crate) fn next() -> Keys {
     reader.taps.consume(nav);
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
+    if !focused {
+        // (The pad reads as let go then, which is no press of Create.)
+        reader.create.spend();
+    }
     let (all, asked) = reader.asks(out, all, Instant::now());
     *lock(&PADS_NOW) = all;
     if let Some(input) = used
@@ -499,7 +543,8 @@ pub(crate) fn next() -> Keys {
     let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
     let refused = mnk::refused();
     if !refused {
-        menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
+        let previous = std::mem::replace(&mut reader.held, held);
+        menumouse::on_keys(held, previous, crate::mouselook::ui_mode, mnk::only_button);
     }
     mnk::update_pad_cursor(all.pressed(), !down.is_empty());
     mnk::update_external_cursor_lock(window);
@@ -525,6 +570,12 @@ pub(crate) fn next() -> Keys {
             given.typed = PadState::REST;
         }
     }
+    // A mod that wraps the shim's methods in place changes what is read back from it, or leaves it as it is.
+    let wrapped = games && !hooked && crate::gameinput_shim::shim_wrapped();
+    if wrapped {
+        let published = with_keys(pad, &given.typed);
+        given.take_wrapped(published, through_wrapper(published, raw_keyboard));
+    }
     reader.menu_nav.filter(&mut given);
     if nav & A != 0 {
         reader.confirms.late = 0;
@@ -536,7 +587,8 @@ pub(crate) fn next() -> Keys {
         THE_GAMES.store(false, Relaxed);
     }
     let Given { pad, typed, keyboard } = given;
-    if !hooked || look != Look::Games {
+    // (A mod's reads keep seeing what it was given, not that and its answer by turns.)
+    if !(hooked || wrapped) || look != Look::Games {
         crate::gameinput_shim::publish(pad, keyboard);
     }
     if !refused && !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
@@ -557,6 +609,12 @@ pub(crate) fn through_mod(pad: PadState, keyboard: Keys) -> (Option<Keys>, Optio
     (keys, its.map(|its| if chained { its } else { merged(&[Some(pad), Some(its)]) }))
 }
 
+/// What a wrapper in the shim's own tables makes of `pad` and `keyboard`; `None` where it gives no reading.
+pub(crate) fn through_wrapper(pad: PadState, keyboard: Keys) -> (Option<Keys>, Option<PadState>) {
+    crate::gameinput_shim::publish(pad, keyboard);
+    crate::engine::external_readings().unwrap_or_default()
+}
+
 /// The frame could not be read: nothing is pressed in it.
 pub(crate) fn nothing() -> Keys {
     THE_GAMES.store(false, Relaxed);
@@ -573,6 +631,50 @@ pub(crate) fn show(pad: PadState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed_frame() -> (Given, PadState) {
+        let pad = PadState { buttons: A | crate::pad::CREATE, right_x: 0.5, ..PadState::REST };
+        let typed = PadState { buttons: B, left_y: 1.0, ..PadState::REST };
+        let given = Given { pad, typed, keyboard: [b'W'].into_iter().collect() };
+        (given, with_keys(pad, &typed))
+    }
+
+    /// What the shim answers when nothing changes it.
+    fn read_back(published: PadState) -> PadState {
+        PadState { buttons: published.buttons & !crate::pad::OURS, ..published }
+    }
+
+    #[test]
+    fn a_wrapper_that_changes_nothing_leaves_the_keys_pad_typed() {
+        let (mut given, published) = typed_frame();
+        let before = given;
+        given.take_wrapped(published, (Some(before.keyboard), Some(read_back(published))));
+        assert_eq!(given, before);
+        given.take_wrapped(published, (None, None));
+        assert_eq!(given, before);
+    }
+
+    #[test]
+    fn what_a_wrapper_changes_is_taken_and_our_buttons_stay() {
+        let (mut given, published) = typed_frame();
+        let its = PadState { buttons: X, ..PadState::REST };
+        let keyboard: Keys = [b'E'].into_iter().collect();
+        given.take_wrapped(published, (Some(keyboard), Some(its)));
+        assert_eq!(given, Given { pad: PadState { buttons: X | crate::pad::CREATE, ..its }, typed: PadState::REST, keyboard });
+    }
+
+    #[test]
+    fn a_wrappers_pad_and_keys_are_taken_each_on_their_own() {
+        let (mut given, published) = typed_frame();
+        let before = given;
+        given.take_wrapped(published, (Some(Keys::default()), Some(read_back(published))));
+        assert_eq!(given, Given { keyboard: Keys::default(), ..before });
+
+        let (mut given, published) = typed_frame();
+        given.take_wrapped(published, (Some(before.keyboard), Some(PadState::REST)));
+        let pad = PadState { buttons: crate::pad::CREATE, ..PadState::REST };
+        assert_eq!(given, Given { pad, typed: PadState::REST, keyboard: before.keyboard });
+    }
 
     #[test]
     fn background_pads_are_opt_in() {
@@ -850,6 +952,26 @@ mod tests {
         assert_eq!(at(0, false).1, vec![]);
         assert_eq!(at(10, false).0.buttons, VIEW | MENU);
         assert_eq!(at(20, true).1, vec![Asked::Menu]);
+    }
+
+    #[test]
+    fn create_alone_opens_the_map_and_its_combinations_do_not() {
+        use crate::hotkeys::{CREATE, TOUCHPAD};
+        use crate::pad::VIEW;
+        for opens in [false, true] {
+            let mut reader = Reader { opens, create_is_view: true, ..Reader::new(None) };
+            let begin = Instant::now();
+            let mut at = |ms, out, buttons| {
+                let (pad, asked) = reader.asks(out, PadState { buttons, ..PadState::REST }, begin + Duration::from_millis(ms));
+                (pad.buttons, asked)
+            };
+            assert_eq!([at(0, false, CREATE), at(80, false, 0), at(200, false, 0)], [(0, vec![]), (VIEW, vec![]), (0, vec![])]);
+            at(300, false, CREATE);
+            assert_eq!(at(400, false, CREATE | TOUCHPAD | VIEW), (0, vec![Asked::FirstPerson]));
+            assert_eq!([at(420, false, CREATE), at(440, false, 0)], [(0, vec![]), (0, vec![])]);
+            // Pressed in our menu, and let go after it closed.
+            assert_eq!([at(500, true, CREATE), at(520, false, CREATE), at(540, false, 0)], [(0, vec![]), (0, vec![]), (0, vec![])]);
+        }
     }
 
     #[test]

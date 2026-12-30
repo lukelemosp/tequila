@@ -25,6 +25,7 @@ mod asked;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
+pub(crate) mod busy;
 mod cached;
 pub(crate) mod canvas;
 mod capture;
@@ -78,9 +79,17 @@ mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
 mod fsrfg;
-pub(crate) mod handles;
+#[path = "handles.rs"]
+mod handle_api;
+// Keep the file identity at the two ends of a streamed handle's lifetime.
+pub(crate) mod handles {
+    pub(crate) use super::handle_api::*;
+    pub(crate) use super::views::fade::{hand_out, release};
+}
 pub(crate) mod hdr;
+mod hdr_hooks;
 mod hooks;
+pub use hooks::{handset_geometry, handset_texture};
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;
@@ -112,6 +121,7 @@ mod shelf;
 pub(crate) mod places;
 mod preload;
 mod prepare;
+pub(crate) mod pressure;
 pub(crate) mod refresh;
 pub(crate) mod programs;
 pub(crate) mod raw;
@@ -122,6 +132,7 @@ pub(crate) mod read_back;
 pub(crate) mod recorder;
 mod rectangles;
 mod rings;
+pub(crate) mod antilag;
 pub(crate) mod reflex;
 pub(crate) mod records;
 mod renewed;

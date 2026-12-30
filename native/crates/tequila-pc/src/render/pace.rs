@@ -351,6 +351,7 @@ impl Pace {
                 if held != capped() {
                     CAPPED.store(held, Relaxed);
                 }
+                super::tickhold::flipped(turn.left);
             }
             (turn, now, every)
         };

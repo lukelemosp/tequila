@@ -614,6 +614,7 @@ impl Submission {
                             }
                             g.led = open.leads.map(|s| (open.name, s));
                             super::listing::ran(open.name, which);
+                            super::rays::ran(open.name);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
                             labels::went("run", which, open.name, 0);
@@ -869,6 +870,7 @@ impl Submission {
                 touched.extend(open.touch.take());
             }
             super::listing::ran(open.name, 0);
+            super::rays::ran(open.name);
             labels::went("ahead", 0, open.name, n);
             g.group.push(Some(list.take(open.list)));
             g.ahead.ran.push((open.number, open.marks));

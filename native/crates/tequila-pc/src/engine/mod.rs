@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod addon_records;
+mod at_speed;
 mod audio_cmd_ring;
 mod beside;
 pub mod budget;
@@ -15,37 +17,51 @@ mod bvh_pool;
 pub mod color_filter;
 mod command_pages;
 mod crashguard;
+mod vehicleguard;
 pub mod crowds;
 mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
+mod early;
 pub mod effects;
+mod entity_components;
+mod event_pool;
 mod exit_game;
+mod fade_in;
 mod far_objects;
 pub(crate) mod fast_startup;
 pub(crate) mod finer;
 pub mod first_person;
 mod futex;
+mod gradient;
 mod guards;
 mod hair;
+mod hand_over;
 mod hotspots;
 pub mod hud_width;
 mod image;
+mod interior_bounds;
 mod jobpool;
 mod joinwake;
+mod kind_lookup;
+mod model_check;
+mod model_detail;
 mod lock_retry;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod object_room;
 pub(crate) mod order;
+mod page_transitions;
 mod patch_pair;
+mod people;
 mod phone_exposure;
 pub mod placement;
 mod poolfull;
 #[cfg(test)]
 pub(crate) mod program_tests;
 pub(crate) mod pt;
+mod pt_plants;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -55,29 +71,40 @@ mod record32;
 mod record_guard;
 mod record_room;
 mod repairguard;
+mod requests;
 pub mod shapes;
+mod shared_pages;
+mod slots;
 mod small;
 mod spins;
 mod split;
 mod steady_areas;
 mod steady_reflections;
 mod tables;
+pub(crate) mod texture_distance;
 mod textures;
 pub mod threads;
+mod title_code;
+mod tree_change;
 mod tree_fade;
 mod tree_keys;
 mod tree_quality;
+mod tree_reflections;
 pub(crate) mod ultra;
+mod uploads;
+mod vehicle_lod_distances;
 mod vehfree;
 mod vehlock;
 pub mod view_angle;
 mod view_guard;
 mod view_watch;
+mod visible;
 mod watchdog_table;
 mod water_order;
 mod weather;
 mod weathers;
 pub mod wide;
+pub mod wide_interface;
 
 pub use small::leave_out_levels;
 
@@ -147,12 +174,17 @@ pub unsafe fn finish(base: usize, info: &larp_pe::ImageInfo) {
 /// The program of this build ([`crate::title::BUILD`]) is mapped at `base` and nothing of it runs yet; the settings are loaded.
 pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
+    let distance_start;
     // SAFETY: by contract.
     unsafe {
         threads::activate(base)?;
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
+        early::install(crate::title::BUILD, base)?;
+        visible::install(crate::title::BUILD, base)?;
+        shared_pages::install(crate::title::BUILD, base);
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        pt_plants::install(crate::title::BUILD, base);
         ray_scene::install(crate::title::BUILD, base);
         far_objects::install(crate::title::BUILD, base);
         steady_reflections::install(crate::title::BUILD, base);
@@ -164,18 +196,28 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (It compares the places the next one changes.)
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
+        // (An optional fix: where something else changed this place first, the code is left as it is.)
+        if let Err(error) = requests::install(base) {
+            tracing::warn!(%error, "the engine: skipping the emptied-request guard");
+        }
         object_room::install(base)?;
-        draw_distance::install(base, hooks)?;
+        distance_start = draw_distance::install(base, hooks)?;
         view_watch::install(base);
+        // Check the ordered loop before order::install redirects its wait for deferred wakes.
+        hand_over::install(base);
         order::install(base, hooks)?;
         effects::install(base)?;
         finer::install(base)?;
+        texture_distance::install(base)?;
+        at_speed::install(base);
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         steady_areas::install(crate::title::BUILD, base);
         color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
+        // Before tree_quality, which takes over from it at the four sites both change.
+        tree_change::install(crate::title::BUILD, base)?;
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.
@@ -186,9 +228,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { ultra::full_reflections(base) };
     hair::install(base, image::BYTES);
     // SAFETY: by contract.
-    unsafe { tree_quality::install(crate::title::BUILD, base) }?;
+    let trees = unsafe { tree_quality::install(crate::title::BUILD, base) }?;
+    if trees {
+        crate::settings::trees_mended();
+    }
+    // SAFETY: the image is still idle. Only a successful tree installation owns all three group slots.
+    unsafe { model_detail::install(base, distance_start, trees) }?;
     // SAFETY: by contract.
     unsafe { tree_fade::install(crate::title::BUILD, base) };
+    // SAFETY: the same.
+    unsafe { tree_reflections::install(crate::title::BUILD, base) };
     // (Two ends of the game Darner's players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
@@ -199,6 +248,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         record32::install(base)?;
         crashguard::install(crate::title::BUILD, base);
         repairguard::install(crate::title::BUILD, base);
+        vehicleguard::install(crate::title::BUILD, base);
     }
     jobpool::install(crate::title::BUILD, base);
     poolfull::install(crate::title::BUILD, base);
@@ -213,6 +263,21 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    // (More of the kind, from Suspect Native and Darner: each compares its places first, and is left out where one of them differs.)
+    event_pool::install(base);
+    vehicle_lod_distances::install(base);
+    interior_bounds::install(base);
+    entity_components::install(base);
+    page_transitions::install(base);
+    model_check::install(base);
+    kind_lookup::install(base);
+    addon_records::install(base);
+    uploads::install(base);
+    // SAFETY: still idle. Tree quality checks the original selector before gradient wraps it.
+    unsafe {
+        gradient::install(crate::title::BUILD, base)?;
+        fade_in::install(crate::title::BUILD, base)?;
+    }
     Ok(())
 }
 

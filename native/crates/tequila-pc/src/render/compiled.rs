@@ -379,6 +379,75 @@ impl Files<'_> {
     }
 }
 
+/// How many stores of other heads are kept beside the one in use: `LARP_PC_RENDER_SHELVES=<n>`, or one under Wine and none on Windows, where the head
+/// changes with the driver, which seldom goes back. (A store may have 10 GB.)
+fn shelves() -> usize {
+    let asked = std::env::var("LARP_PC_RENDER_SHELVES").ok().and_then(|v| v.trim().parse().ok());
+    asked.unwrap_or_else(|| crate::panels::f1::base::rig::on_wine().into())
+}
+
+/// The store of another head is put aside, not emptied, and one put aside earlier for this head comes back: under Wine the head changes with
+/// every build of vkd3d-proton (Proton's updates, a vkd3d of one's own), and going back to one would otherwise compile all of it again. Before the
+/// files are opened, because an open file cannot be renamed. What goes wrong here only costs what is kept: `open` begins anew as before.
+fn shelve(folder: &Path, head: &[u8; HEAD], most: usize) {
+    if most == 0 {
+        return;
+    }
+    let shelf = |of: &[u8], ending: &str| folder.join(format!("pipelines-{:016x}.{ending}", sum(of)));
+    let (code, list) = (folder.join(CODE), folder.join(LIST));
+    let head_of = |path: &Path| -> Option<[u8; HEAD]> {
+        let mut have = [0; HEAD];
+        let f = File::open(path).ok()?;
+        (f.metadata().ok()?.len() > HEAD as u64 && read_all(&f, &mut have, 0).is_ok()).then_some(have)
+    };
+    let (Some(had), Some(listed)) = (head_of(&code), head_of(&list)) else {
+        return restore(folder, head, &shelf);
+    };
+    if had == *head && listed == *head {
+        return;
+    }
+    if had == listed {
+        let moved = std::fs::rename(&code, shelf(&had, "bin")).and_then(|()| std::fs::rename(&list, shelf(&had, "list")));
+        match moved {
+            Ok(()) => tracing::info!("PC renderer: the kept pipelines of another driver or Direct3D are put aside ({})", shelf(&had, "bin").display()),
+            Err(e) => tracing::warn!("PC renderer: the kept pipelines of another driver or Direct3D could not be put aside, they begin anew: {e}"),
+        }
+    }
+    restore(folder, head, &shelf);
+    let mut shelved: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("pipelines-") && n.ends_with(".bin")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    shelved.sort();
+    while shelved.len() > most {
+        let (_, bin) = shelved.remove(0);
+        let _ = std::fs::remove_file(bin.with_extension("list"));
+        match std::fs::remove_file(&bin) {
+            Ok(()) => tracing::info!("PC renderer: the oldest kept pipelines put aside are deleted ({})", bin.display()),
+            Err(e) => tracing::warn!("PC renderer: {}: {e}", bin.display()),
+        }
+    }
+}
+
+/// One put aside for this head is taken back, if there is one and nothing is in the way.
+fn restore(folder: &Path, head: &[u8; HEAD], shelf: &dyn Fn(&[u8], &str) -> std::path::PathBuf) {
+    let (bin, list) = (shelf(head, "bin"), shelf(head, "list"));
+    let full = |name: &str| std::fs::metadata(folder.join(name)).is_ok_and(|m| m.len() > HEAD as u64);
+    if !bin.exists() || !list.exists() || full(CODE) || full(LIST) {
+        return;
+    }
+    for name in [CODE, LIST] {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+    match std::fs::rename(&bin, folder.join(CODE)).and_then(|()| std::fs::rename(&list, folder.join(LIST))) {
+        Ok(()) => tracing::info!("PC renderer: the kept pipelines of this driver and Direct3D are taken back from {}", bin.display()),
+        Err(e) => tracing::warn!("PC renderer: the kept pipelines put aside for this driver could not be taken back: {e}"),
+    }
+}
+
 impl Compiled {
     /// The files of a folder, for the card and driver `head` names ([`card`]). An error: somebody else writes them, or they cannot be.
     pub(crate) fn open(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
@@ -387,6 +456,7 @@ impl Compiled {
 
     fn open_with(folder: &Path, head: [u8; HEAD], fast: bool) -> Result<Compiled, String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        shelve(folder, &head, shelves());
         let patience = Patience::of(Duration::from_secs(2));
         let file = |name: &str| {
             let path = folder.join(name);
@@ -602,6 +672,34 @@ pub(super) mod tests {
 
     fn blob(n: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
+    }
+
+    /// The store of another head is put aside and comes back with that head, and no more are kept than asked for. With none, it begins anew as ever.
+    #[test]
+    fn the_store_of_another_head_is_put_aside_and_comes_back() {
+        let at = folder("compiled-shelf");
+        let heads = [[1; HEAD], [2; HEAD], [3; HEAD]];
+        let fill = |head: [u8; HEAD]| {
+            for name in [CODE, LIST] {
+                std::fs::write(at.join(name), [&head[..], &[head[0]; 100]].concat()).unwrap();
+            }
+        };
+        let in_use = || std::fs::read(at.join(CODE)).ok().map(|b| b[0]);
+        let aside = || std::fs::read_dir(&at).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pipelines-")).count();
+        std::fs::create_dir_all(&at).unwrap();
+        fill(heads[0]);
+        shelve(&at, &heads[1], 0);
+        assert_eq!((in_use(), aside()), (Some(1), 0), "none are kept: nothing moves");
+        shelve(&at, &heads[0], 1);
+        assert_eq!((in_use(), aside()), (Some(1), 0), "it is this head's already");
+        shelve(&at, &heads[1], 1);
+        assert_eq!((in_use(), aside()), (None, 2), "the blobs and the list are put aside");
+        fill(heads[1]);
+        shelve(&at, &heads[0], 1);
+        assert_eq!((in_use(), aside()), (Some(1), 2), "the first is back, the second aside");
+        shelve(&at, &heads[2], 1);
+        assert_eq!((in_use(), aside()), (None, 2), "one is kept");
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     #[test]

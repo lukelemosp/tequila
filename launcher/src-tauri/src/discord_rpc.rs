@@ -26,7 +26,7 @@ use crate::{
     config::DiscordRpc as DiscordConfig,
     foreground,
     game_state::{self, GameSnapshot, RegionTable, ScreenState},
-    process, updater,
+    playtime, process, updater,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -273,9 +273,38 @@ impl PresencePayload {
             },
             "assets": {
                 "large_image": large_image,
-                "large_text": large_text,
+                "large_text": truncate_discord(large_text),
             }
         })
+    }
+}
+
+fn format_playtime_for_discord(total_seconds: u64) -> Option<String> {
+    if total_seconds < 60 {
+        return None;
+    }
+    let total_minutes = total_seconds / 60;
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    Some(match (hours, minutes) {
+        (0, m) => format!("{m}m played"),
+        (h, 0) => format!("{h}h played"),
+        (h, m) => format!("{h}h {m}m played"),
+    })
+}
+
+fn compose_large_text(base: &str, show_playtime: bool, total_seconds: u64) -> String {
+    if !show_playtime {
+        return truncate_discord(base);
+    }
+    let Some(played) = format_playtime_for_discord(total_seconds) else {
+        return truncate_discord(base);
+    };
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        truncate_discord(&played)
+    } else {
+        truncate_discord(&format!("{trimmed} · {played}"))
     }
 }
 
@@ -444,7 +473,12 @@ pub struct DiscordRpcService {
 }
 
 impl DiscordRpcService {
-    pub fn start(app: AppHandle, base: PathBuf, initial: DiscordConfig) -> Self {
+    pub fn start(
+        app: AppHandle,
+        base: PathBuf,
+        initial: DiscordConfig,
+        playtime: playtime::Tracker,
+    ) -> Self {
         let regions_file = base.join("discord-regions.json").display().to_string();
         let launcher_started_at = game_state::now_unix_secs();
         let initial_status = RpcStatus {
@@ -466,7 +500,7 @@ impl DiscordRpcService {
         let worker_inner = Arc::clone(&inner);
         thread::Builder::new()
             .name("tequila-discord-rpc".into())
-            .spawn(move || run_loop(app, base, regions_file, launcher_started_at, worker_inner))
+            .spawn(move || run_loop(app, base, regions_file, launcher_started_at, playtime, worker_inner))
             .ok();
         Self { inner }
     }
@@ -530,6 +564,7 @@ fn run_loop(
     base: PathBuf,
     regions_file: String,
     launcher_started_at: u64,
+    playtime: playtime::Tracker,
     inner: Arc<(Mutex<Shared>, Condvar)>,
 ) {
     let mut regions = RegionTable::new(&base);
@@ -660,16 +695,26 @@ fn run_loop(
             if let Some(c) = client.as_mut() {
                 match c.poll_incoming() {
                     Ok(()) => {
+                        let total_seconds = if config.show_playtime {
+                            playtime.snapshot().total_seconds
+                        } else {
+                            0
+                        };
+                        let large_text = compose_large_text(
+                            &resolved_app.large_text,
+                            config.show_playtime,
+                            total_seconds,
+                        );
                         let key = (
                             payload.clone(),
                             resolved_app.large_image.clone(),
-                            resolved_app.large_text.clone(),
+                            large_text.clone(),
                         );
                         if last_payload.as_ref() != Some(&key) {
                             match c.set_activity(
                                 &payload,
                                 &resolved_app.large_image,
-                                &resolved_app.large_text,
+                                &large_text,
                                 &mut nonce,
                             ) {
                                 Ok(()) => {
@@ -1171,5 +1216,53 @@ mod tests {
         assert_eq!(from_local.source, "custom");
 
         assert!(parse_remote_config(br#"{"clientId":"bad"}"#).is_none());
+    }
+
+    #[test]
+    fn formats_discord_playtime_in_large_text() {
+        assert_eq!(compose_large_text("Grand Theft Auto VI", false, 0), "Grand Theft Auto VI");
+        assert_eq!(compose_large_text("Grand Theft Auto VI", false, 12 * 3600 + 30 * 60), "Grand Theft Auto VI");
+
+        assert_eq!(compose_large_text("Grand Theft Auto VI", true, 0), "Grand Theft Auto VI");
+        assert_eq!(compose_large_text("Grand Theft Auto VI", true, 59), "Grand Theft Auto VI");
+        assert_eq!(compose_large_text("Grand Theft Auto VI", true, 60), "Grand Theft Auto VI · 1m played");
+        assert_eq!(compose_large_text("Grand Theft Auto VI", true, 45 * 60 + 40), "Grand Theft Auto VI · 45m played");
+        assert_eq!(compose_large_text("Grand Theft Auto VI", true, 3600), "Grand Theft Auto VI · 1h played");
+        assert_eq!(
+            compose_large_text("Grand Theft Auto VI", true, 12 * 3600 + 30 * 60),
+            "Grand Theft Auto VI · 12h 30m played"
+        );
+
+        let long_base = "A".repeat(130);
+        let formatted = compose_large_text(&long_base, true, 12 * 3600 + 30 * 60);
+        assert!(formatted.len() <= 128);
+        assert!(formatted.ends_with('…'));
+    }
+
+    #[test]
+    fn activity_json_suppresses_cumulative_playtime_when_disabled() {
+        let payload = PresencePayload {
+            details: "Exploring Vice Beach".into(),
+            state: "Driving".into(),
+            started_at: 1_700_000_000,
+            pid: 42,
+        };
+        let shown_text = compose_large_text("Grand Theft Auto VI", true, 5 * 3600 + 15 * 60);
+        let shown_json = payload.to_activity_json("gta6", &shown_text);
+        assert_eq!(shown_json["assets"]["large_text"], "Grand Theft Auto VI · 5h 15m played");
+
+        let hidden_text = compose_large_text("Grand Theft Auto VI", false, 5 * 3600 + 15 * 60);
+        let hidden_json = payload.to_activity_json("gta6", &hidden_text);
+        assert_eq!(hidden_json["assets"]["large_text"], "Grand Theft Auto VI");
+        assert!(!hidden_json["assets"]["large_text"].as_str().unwrap().contains("played"));
+        assert_ne!(shown_text, hidden_text);
+
+        assert_eq!(compose_large_text("   ", true, 120), "2m played");
+        assert_eq!(compose_large_text("   ", false, 120), "");
+
+        let utf8_base = "日本語".repeat(50);
+        let truncated = compose_large_text(&utf8_base, true, 3600);
+        assert!(truncated.len() <= 128);
+        assert!(truncated.ends_with('…'));
     }
 }

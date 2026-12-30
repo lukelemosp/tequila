@@ -4,6 +4,7 @@
 //! file, are in `mods/install.rs` and `mods/pe.rs`.
 
 mod compat;
+pub(crate) mod ini;
 pub(crate) mod library;
 pub(crate) mod install;
 pub(crate) mod pe;
@@ -129,9 +130,14 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
             position: entry.position,
         })
         .collect();
+    let compatibility = compat::scan(&dir);
+    let mut library = library::overview(&dir);
+    if let Some(root) = dir.parent() {
+        library.attribute(root, &compatibility.warnings);
+    }
     Ok(ModList {
-        compatibility: compat::scan(&dir),
-        library: library::overview(&dir),
+        compatibility,
+        library,
         all_off: larp_modman::is_all_off(&dir),
         env_off: larp_modman::env_off(),
         game_folder: larp_modman::game_folder_of(&dir),
@@ -326,4 +332,26 @@ pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, o
  })?;
  Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
  })())
+}
+
+#[tauri::command(async)]
+pub fn read_mod_settings(config: Config, id: String) -> Reply<Vec<library::IniFile>> {
+    reply(
+        exclusive(&config, |dir| {
+            library::read_settings(dir.parent().context("No installation")?, &id)
+        })
+        .map(|(files, _)| files),
+    )
+}
+
+/// What installing would do, before anything is changed.
+#[tauri::command(async)]
+pub fn preview_mods(config: Config, sources: Vec<PathBuf>) -> Reply<library::Preview> {
+    reply(
+        exclusive(&config, |dir| {
+            install::check_writable(dir)?;
+            library::preview(dir.parent().context("No installation")?, &sources)
+        })
+        .map(|(preview, _)| preview),
+    )
 }

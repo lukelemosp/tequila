@@ -151,6 +151,7 @@ pub(super) struct File {
     path: Box<[u16]>,
     /// As the engine spells it, in small letters.
     pub(super) name: Box<str>,
+    pub(super) storage_view: OnceLock<Option<usize>>,
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
@@ -168,6 +169,11 @@ impl Drop for Handle {
 }
 
 impl File {
+    /// Where it is, for Windows; it ends with a nought.
+    pub(super) fn host_path(&self) -> &[u16] {
+        &self.path
+    }
+
     /// `path` ends with a nought.
     pub(super) fn open(path: &[u16], name: &str) -> io::Result<File> {
         let handle = Self::opened(path, 0)?;
@@ -178,6 +184,7 @@ impl File {
             textures: OnceLock::new(),
             path: path.into(),
             name: name.to_lowercase().into(),
+            storage_view: OnceLock::new(),
             bytes,
             time,
         })

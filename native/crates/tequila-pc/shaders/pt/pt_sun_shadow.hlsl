@@ -7,6 +7,7 @@ RWTexture2D<unorm float>  mask_out : register(u0);
     ", SRV(t2, space=1, flags=DATA_VOLATILE), SRV(t3, space=1, flags=DATA_VOLATILE)" \
     ", SRV(t4, space=2, flags=DATA_VOLATILE), SRV(t5, space=2, flags=DATA_VOLATILE)" \
     ", SRV(t6, space=2, flags=DATA_VOLATILE), SRV(t7, space=2, flags=DATA_VOLATILE)" \
+    ", SRV(t8, space=2, flags=DATA_VOLATILE), SRV(t9, space=2, flags=DATA_VOLATILE)" \
     ", StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP, maxLOD=12.0)" \
     ", StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_WRAP, addressV=TEXTURE_ADDRESS_WRAP, addressW=TEXTURE_ADDRESS_WRAP)"
 
@@ -14,6 +15,8 @@ ByteAddressBuffer sun_constants : register(t4, space2);
 ByteAddressBuffer sun_material : register(t5, space2);
 ByteAddressBuffer sun_instances : register(t6, space2);
 ByteAddressBuffer sun_projections : register(t7, space2);
+ByteAddressBuffer sun_cloud_buf : register(t8, space2);
+ByteAddressBuffer sun_cloud_proj : register(t9, space2);
 
 static const float FAR_RAY = 4096.0;
 static const uint NEAR_MASK = 0xE5u;
@@ -40,7 +43,10 @@ static const uint STAT_ALPHA_UNKNOWN = 10u;
 static const uint STAT_ALPHA_LIMIT = 11u;
 static const uint STAT_LIVE_BIAS = 12u;
 static const uint STAT_LIVE_PARALLAX = 13u;
+static const uint STAT_LIVE_CLOUDS = 14u;
 static const uint SUN_STATS_BOUND = 4u;
+static const uint SUN_CLOUDS_VALID = 8u;
+static const uint SUN_CLOUDS_REQUIRED = 16u;
 static const uint MAX_CANDIDATES = 64u;
 static const uint HIT_CLEAR = 0u;
 static const uint HIT_BLOCKED = 1u;
@@ -179,7 +185,7 @@ float3 SampleCone(float2 u, float3 axis, float3 t, float3 bt) {
     return normalize(t * (sin_t * cos(phi)) + bt * (sin_t * sin(phi)) + axis * (1.0 - drop));
 }
 
-float SampleVisibility(float3 origin, float3 dir, float least, float stock, inout uint counts[STAT_WORDS]) {
+float SampleVisibility(float3 origin, float3 dir, float least, float stock, float cover, inout uint counts[STAT_WORDS]) {
     bool unknown = false;
     uint near_hit = NearBlocker(origin, dir, least, unknown, counts);
     bool blocked = near_hit == HIT_BLOCKED;
@@ -191,7 +197,36 @@ float SampleVisibility(float3 origin, float3 dir, float least, float stock, inou
     uint outcome = blocked ? STAT_BLOCKED : unknown ? STAT_CANDIDATE : STAT_CLEAR;
     counts[outcome] += 1u;
     counts[STAT_TOTAL] += 1u;
-    return blocked ? 0.0 : unknown ? stock * stock : 1.0;
+    return blocked ? 0.0 : unknown ? stock * stock : cover;
+}
+
+float CloudCover(float3 P, out bool live) {
+    live = false;
+    if ((sun_bias_bound & SUN_CLOUDS_VALID) == 0u || sun_cloud_tex_slot == 0u) return 1.0;
+    float2 k = asfloat(sun_cloud_buf.Load2(580u));
+    float4 c0 = asfloat(sun_cloud_proj.Load4(528u));
+    float4 c1 = asfloat(sun_cloud_proj.Load4(544u));
+    float4 c2 = asfloat(sun_cloud_proj.Load4(560u));
+    if (!all(isfinite(k)) || !all(isfinite(c0)) || !all(isfinite(c1)) || !all(isfinite(c2))) return 1.0;
+    float3 c = float3(
+        dot(c0.xyz, P) + c0.w,
+        dot(c1.xyz, P) + c1.w,
+        dot(c2.xyz, P) + c2.w
+    );
+    float2 s = abs(c.xy * 2.0 - 1.0);
+    float3 cloud = 0.0;
+    float edge = 1.0;
+    [branch] if (s.x <= 1.0 && s.y <= 1.0) {
+        Texture2D<float4> cloud_tex = ResourceDescriptorHeap[sun_cloud_tex_slot];
+        cloud = cloud_tex.SampleLevel(pt_linear_clamp, c.xy, 1.0).xyz;
+        edge = saturate(10.0 * (max(s.x, s.y) - 0.9));
+    }
+    float o = min(cloud.z, max(0.0, mad(cloud.y, c.z, -cloud.x)));
+    float through = saturate(exp2(-1.442695 * o) + k.y);
+    float cover = mad(k.x - through, edge, through);
+    if (!isfinite(cover)) return 1.0;
+    live = true;
+    return saturate(cover);
 }
 
 float ReceiverParallax(uint2 px, float depth, float3 normal) {
@@ -234,6 +269,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     float live_k = (sun_bias_bound & 1u) != 0u ? asfloat(sun_constants.Load(208u)) : -1.0;
     bool live_bias = isfinite(live_k) && live_k >= 0.0;
     float parallax = ReceiverParallax(px, depth, N);
+    bool live_clouds = false;
+    float cover = CloudCover(P, live_clouds);
+    if ((sun_bias_bound & SUN_CLOUDS_REQUIRED) != 0u && !live_clouds) return;
     float k = live_bias ? live_k : 0.0005;
     float lift = 0.0025 * abs(z);
     float3 origin = live_bias ? P + N * lift : P * 0.9995 + N * max(0.015, lift);
@@ -245,16 +283,17 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
     counts[STAT_LIVE_BIAS] = live_bias ? 1u : 0u;
     counts[STAT_LIVE_PARALLAX] = parallax > 0.0 ? 1u : 0u;
+    counts[STAT_LIVE_CLOUDS] = live_clouds ? 1u : 0u;
     float visible = 0.0;
     for (uint i = 0u; i < samples; ++i) {
-        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, stock, counts);
+        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, stock, cover, counts);
     }
     visible = lerp(stock * stock, visible / float(samples), weight);
     mask_out[px] = sqrt(saturate(visible));
     if ((sun_bias_bound & SUN_STATS_BOUND) == 0u) return;
 
     [unroll]
-    for (uint i = STAT_RECEIVER_SKIPPED; i <= STAT_LIVE_PARALLAX; ++i) {
+    for (uint i = STAT_RECEIVER_SKIPPED; i <= STAT_LIVE_CLOUDS; ++i) {
         uint total = WaveActiveSum(counts[i]);
         if (WaveIsFirstLane() && total != 0u) stats.InterlockedAdd(4u * i, total);
         counts[i] = 0u;

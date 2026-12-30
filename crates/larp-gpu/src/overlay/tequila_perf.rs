@@ -1204,7 +1204,7 @@ fn paint_hero(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Glas
     let unit_rgb = if theme.is_light { p.accent } else { theme.accent_primary };
     match real_line {
         Some(real) => {
-            let real_txt = draw_text!("{real:.0} real");
+            let real_txt = draw_text!("{real:.0} {}", super::tr("perf.hud.real", "real"));
             let rf = if full { 10.5 } else { 9.0 } * s;
             let (_, rh) = Canvas::measure_text(FontStyle::Ui, rf, &real_txt);
             let block = uh + 2.0 * s + rh;
@@ -1224,8 +1224,8 @@ fn paint_hero(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Glas
     let (_, mh) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_txt);
     let cap_font = if full { 9.5 } else { 8.5 } * s;
     let cap = match snap.jitter_ms {
-        Some(j) if full => draw_text!("\u{00B1}{j:.1} ms jitter"),
-        _ => draw_text!("frame time"),
+        Some(j) if full => draw_text!("\u{00B1}{j:.1} ms {}", super::tr("perf.hud.jitter", "jitter")),
+        _ => draw_text!("{}", super::tr("perf.hud.frame_time", "frame time")),
     };
     let (_, ch) = Canvas::measure_text(FontStyle::Ui, cap_font, &cap);
     let block = mh + 2.0 * s + ch;
@@ -1241,7 +1241,7 @@ fn paint_config_line(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
         (Some((rw, rh)), Some((ow, oh))) if rw > 0 && ow > 0 && (rw != ow || rh != oh) => {
             draw_text!("{rw}\u{00D7}{rh} \u{2192} {ow}\u{00D7}{oh}")
         }
-        (_, Some((ow, oh))) if ow > 0 => draw_text!("{ow}\u{00D7}{oh} native"),
+        (_, Some((ow, oh))) if ow > 0 => draw_text!("{ow}\u{00D7}{oh} {}", super::tr("perf.hud.native", "native")),
         _ => DrawText::default(),
     };
     let mut feats = DrawText::default();
@@ -1328,13 +1328,15 @@ fn paint_stat(c: &mut Canvas, x: f32, y: f32, s: f32, caption: &str, value: &str
 
 fn paint_lows(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let col = r.w / 3.0;
+    let tr = super::tr;
     let longest = valid(snap.longest_ms).map_or_else(|| draw_text!("--"), |ms| draw_text!("{} ms", fmt_ms(ms)));
-    paint_stat(c, r.x, r.y, s, "1% low", &fps_of(snap.low_1pct_ms), theme, true);
-    paint_stat(c, r.x + col, r.y, s, "0.1% low", &fps_of(snap.low_01pct_ms), theme, true);
-    paint_stat(c, r.x + 2.0 * col, r.y, s, "Longest frame", &longest, theme, true);
+    paint_stat(c, r.x, r.y, s, tr("perf.1pct_low", "1% low"), &fps_of(snap.low_1pct_ms), theme, true);
+    paint_stat(c, r.x + col, r.y, s, tr("perf.01pct_low", "0.1% low"), &fps_of(snap.low_01pct_ms), theme, true);
+    paint_stat(c, r.x + 2.0 * col, r.y, s, tr("perf.hud.longest_frame", "Longest frame"), &longest, theme, true);
 }
 
 fn paint_simple_trio(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let tr = super::tr;
     let gpu = valid(snap.gpu_busy_pct).map_or_else(|| draw_text!("--"), |v| draw_text!("{v:.0}%"));
     let vram = snap.vram.as_ref().map_or_else(
         || draw_text!("--"),
@@ -1342,9 +1344,9 @@ fn paint_simple_trio(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
     );
     let gpu_w = r.w * 0.24;
     let vram_w = r.w * 0.44;
-    paint_stat(c, r.x, r.y, s, "GPU", &gpu, theme, false);
-    paint_stat(c, r.x + gpu_w, r.y, s, "VRAM", &vram, theme, false);
-    paint_stat(c, r.x + gpu_w + vram_w, r.y, s, "1% low", &fps_of(snap.low_1pct_ms), theme, false);
+    paint_stat(c, r.x, r.y, s, tr("perf.gpu", "GPU"), &gpu, theme, false);
+    paint_stat(c, r.x + gpu_w, r.y, s, tr("perf.vram", "VRAM"), &vram, theme, false);
+    paint_stat(c, r.x + gpu_w + vram_w, r.y, s, tr("perf.1pct_low", "1% low"), &fps_of(snap.low_1pct_ms), theme, false);
 }
 
 fn severity_rgb(sev: LimiterSeverity, theme: &GlassTheme) -> [u8; 3] {
@@ -1356,6 +1358,17 @@ fn severity_rgb(sev: LimiterSeverity, theme: &GlassTheme) -> [u8; 3] {
 }
 
 fn tag_title(tag: &str) -> DrawText {
+    // Translate known limiter tags first; otherwise soften shouting ASCII tags.
+    let translated = match tag {
+        "VRAM FULL" => super::tr("perf.tag.vram_full", ""),
+        "SHARED FULL" => super::tr("perf.tag.shared_full", ""),
+        "LOW MEMORY" => super::tr("perf.tag.low_memory", ""),
+        "SHADERS" => super::tr("perf.tag.shaders", ""),
+        _ => "",
+    };
+    if !translated.is_empty() {
+        return draw_text!("{translated}");
+    }
     // "VRAM FULL" -> "VRAM full": keep acronyms, soften the shouting.
     const KEEP: [&str; 9] = ["GPU", "CPU", "VRAM", "RAM", "FPS", "PSO", "LIVE", "FG", "RR"];
     let mut out = DrawText::default();
@@ -1447,11 +1460,12 @@ fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gl
         }
         _ => (None, draw_text!("--")),
     };
+    let tr = super::tr;
     let rows: [(&str, (Option<f32>, DrawText)); 4] = [
-        ("GPU", pct(snap.gpu_busy_pct)),
-        ("CPU", pct(cpu_display_pct(snap))),
-        ("Busiest thread", pct(snap.cpu_busiest_pct)),
-        ("RAM", ram),
+        (tr("perf.gpu", "GPU"), pct(snap.gpu_busy_pct)),
+        (tr("perf.graph.cpu", "CPU"), pct(cpu_display_pct(snap))),
+        (tr("perf.hud.busiest_thread", "Busiest thread"), pct(snap.cpu_busiest_pct)),
+        (tr("perf.graph.ram", "RAM"), ram),
     ];
     let row_h = 15.0 * s;
     let step = 20.0 * s;
@@ -1481,9 +1495,10 @@ fn pool_shade(rank: usize, theme: &GlassTheme) -> [u8; 3] {
 /// the budget does not turn the figure red by itself.
 fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, full: bool, theme: &GlassTheme) {
     let p = &theme.palette;
+    let tr = super::tr;
     let cy = r.y + 7.5 * s;
-    let value = draw_text!("{:.1} of {:.1} GB", gb(vram.used_bytes), gb(vram.budget_bytes));
-    label_value(c, r.x, r.right(), cy, s, "VRAM", &value, p.fg_muted, if full { p.danger } else { p.fg });
+    let value = draw_text!("{:.1} {} {:.1} GB", gb(vram.used_bytes), tr("perf.hud.of", "of"), gb(vram.budget_bytes));
+    label_value(c, r.x, r.right(), cy, s, tr("perf.vram", "VRAM"), &value, p.fg_muted, if full { p.danger } else { p.fg });
 
     // Legend colours by rank; anything the legend folds into "Other" uses its shade.
     let elevated = vram.no_pool_elevated();
@@ -1526,7 +1541,15 @@ fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, full: bool, them
         let sq = 6.0 * s;
         c.fill_rounded_rect(Rect::new(x, cy - sq * 0.5, sq, sq), 1.5 * s, rgba(shade, 255));
         let warn = entry.is_no_pool && elevated;
-        let name = if entry.is_no_pool { "Untracked" } else { entry.name };
+        let name = if entry.is_no_pool {
+            tr("perf.hud.untracked", "Untracked")
+        } else {
+            match entry.name {
+                "Heap Free" => tr("perf.hud.heap_free", "Heap Free"),
+                "Other" => tr("perf.hud.other", "Other"),
+                other => other,
+            }
+        };
         let value = draw_text!("{:.1}", gb(entry.bytes));
         c.draw_text(x + col_w, text_top(cy, FontStyle::Numeric, f, &value), FontStyle::Numeric, f, rgba(if warn { p.warn } else { p.fg }, 245), TextAlign::Right, &value);
         c.draw_text(x + sq + 6.0 * s, text_top(cy, FontStyle::Ui, f, name), FontStyle::Ui, f, rgba(if warn { p.warn } else { p.fg_muted }, 235), TextAlign::Left, name);
@@ -1535,26 +1558,33 @@ fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, full: bool, them
         let cy = top + vram_rows(vram) as f32 * 15.0 * s + 8.0 * s;
         let value = draw_text!("{:.1} GB", gb(vram.shared_used_bytes));
         let color = if shared_over_budget(vram) { p.warn } else { p.fg };
-        label_value(c, r.x, r.right(), cy, s, "Shared GPU memory", &value, p.fg_muted, color);
+        label_value(c, r.x, r.right(), cy, s, tr("perf.hud.shared_gpu_memory", "Shared GPU memory"), &value, p.fg_muted, color);
     }
 }
 
 fn paint_footer(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
+    let tr = super::tr;
     let cy = r.y + 7.5 * s;
     let value = if snap.pipelines_making > 0 || snap.pipelines_queued > 0 {
-        draw_text!("{} making \u{00B7} {} queued", fmt_count(snap.pipelines_making), fmt_count(snap.pipelines_queued))
+        draw_text!(
+            "{} {} \u{00B7} {} {}",
+            fmt_count(snap.pipelines_making),
+            tr("perf.hud.making", "making"),
+            fmt_count(snap.pipelines_queued),
+            tr("perf.hud.queued", "queued")
+        )
     } else {
-        draw_text!("{} ready", fmt_count(snap.pipelines_total))
+        draw_text!("{} {}", fmt_count(snap.pipelines_total), tr("perf.ready", "ready"))
     };
-    label_value(c, r.x, r.right(), cy, s, "Pipelines", &value, p.fg_muted, p.fg);
+    label_value(c, r.x, r.right(), cy, s, tr("perf.hud.pipelines", "Pipelines"), &value, p.fg_muted, p.fg);
     if let Some(fw) = snap.framewarp.as_ref() {
         let cy = cy + 20.0 * s;
         let value = match fw.detail.as_ref() {
             Some(d) => draw_text!("{} \u{00B7} {d}", fw.status_label),
             None => draw_text!("{}", fw.status_label),
         };
-        label_value(c, r.x, r.right(), cy, s, "Frame Warp", &value, p.fg_muted, if fw.ok { p.fg } else { p.warn });
+        label_value(c, r.x, r.right(), cy, s, tr("perf.frame_warp", "Frame Warp"), &value, p.fg_muted, if fw.ok { p.fg } else { p.warn });
     }
 }
 
@@ -1832,7 +1862,7 @@ pub(crate) fn render_pipeline_progress_for_output(
     let x = shell.x + s(14.0);
     let w = shell.w - s(28.0);
     let title_cy = shell.y + s(11.0 + 8.0);
-    let title = "Compiling shaders";
+    let title = super::tr("perf.hud.compiling_shaders", "Compiling shaders");
     let title_font = s(11.5);
 
     // 1. Reuse or paint the static shell, logo and title.
@@ -1904,7 +1934,12 @@ pub(crate) fn render_pipeline_progress_for_output(
 
     // 4. Count on the left, smoothed rate/ETA on the right, then memory note if throttled.
     let count_cy = bar.bottom() + s(8.0 + 6.5);
-    let count_txt = draw_text!("{} of {} pipelines ready", fmt_count(prog.made), fmt_count(prog.total));
+    let count_txt = draw_text!(
+        "{} / {} {}",
+        fmt_count(prog.made),
+        fmt_count(prog.total),
+        super::tr("perf.hud.pipelines_ready", "pipelines ready")
+    );
     let pace_txt = update_pipeline_pace(prog.made, prog.total);
     let cf = s(10.0);
     if let Some(ref pace) = pace_txt {
@@ -2636,7 +2671,7 @@ pub(crate) mod tests {
         if let Some(msg) = pressure {
             rows.push(Row { band: Band::Plain, spans: vec![Span { column: 0, text: msg.into(), tone: Tone::Value }] });
         }
-        Panel { columns: 40, rows }
+        Panel { columns: 40, rows, tabs: Vec::new(), active_tab: 0 }
     }
 
     #[test]

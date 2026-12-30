@@ -4,6 +4,7 @@
 //! `LARP_F1_MENU=1` brings the imported menu instead, with its pages for the trainer and more (`docs/F1_MENU.md`).
 mod controls;
 mod menu;
+mod mods_page;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -37,6 +38,7 @@ pub(crate) fn settings_are(which: larp_game::settings::Target, value: Option<f64
         Target::PanelScale => overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => overlay::ask_panel_opacity((value.unwrap_or(0.8) * 100.0).round() as u32),
         Target::PerfAlerts => advisor::set_mode(advisor::Mode::from_setting(value)),
+        Target::F10Style => overlay::ask_menu_style(overlay::MenuStyle::from_setting(value)),
         // (The imported menu has figures and a row for them of its own.)
         Target::OverlayMode if others() => {}
         Target::OverlayMode => match value.and_then(size_of) {
@@ -265,7 +267,7 @@ fn progress(made: u64, of: u64) -> Panel {
         Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
     ];
     let bar = Band::Meter { parts: vec![(filled, overlay::accent_rgb())], mark: None, thick: 4 };
-    Panel { columns: COLUMNS, rows: vec![Row { band: Band::Plain, spans }, Row { band: bar, spans: Vec::new() }] }
+    Panel { columns: COLUMNS, rows: vec![Row { band: Band::Plain, spans }, Row { band: bar, spans: Vec::new() }], tabs: Vec::new(), active_tab: 0 }
 }
 
 #[cfg(test)]

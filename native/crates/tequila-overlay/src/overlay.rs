@@ -97,6 +97,11 @@ pub struct Row {
 pub struct Panel {
     pub columns: u16,
     pub rows: Vec<Row>,
+    /// Optional structured category tab names for the F10 settings menu.
+    /// Empty for legacy panels (which fall back to parsing row 0).
+    pub tabs: Vec<String>,
+    /// Index of the active tab in [`Self::tabs`].
+    pub active_tab: usize,
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
@@ -121,6 +126,25 @@ const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Ale
 struct Slot {
     shown: AtomicBool,
     panel: Mutex<Option<(u64, Panel)>>,
+}
+
+static TRANSLATOR: OnceLock<fn(&str) -> Option<&'static str>> = OnceLock::new();
+
+/// Registers the runtime localization callback (e.g. `larp_core::i18n::lookup`).
+pub fn set_translator(f: fn(&str) -> Option<&'static str>) {
+    let _ = TRANSLATOR.set(f);
+}
+
+/// Looks up a UI translation key, falling back to `fallback` when unset or missing.
+#[inline]
+pub(crate) fn tr<'a>(key: &str, fallback: &'a str) -> &'a str {
+    TRANSLATOR.get().and_then(|f| f(key)).unwrap_or(fallback)
+}
+
+/// Drops cached performance HUD and pipeline-progress backdrops (e.g. after a language change).
+pub fn clear_perf_caches() {
+    tequila_perf::clear_backdrop_cache();
+    tequila_perf::clear_pipeline_backdrop_cache();
 }
 
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
@@ -169,7 +193,7 @@ pub fn hide() {
 static HIDES: AtomicU64 = AtomicU64::new(0);
 
 /// Cached Tequila F10 layout for exact pointer / FOV slider hit-testing.
-static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), tequila_ui::MenuLayout)>> = Mutex::new(None);
+static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), MenuStyle, tequila_ui::MenuLayout)>> = Mutex::new(None);
 
 /// Opt-out switch (`LARP_OVERLAY_LEGACY=1`) to fall back to the classic grid F10 menu.
 fn legacy_menu_forced() -> bool {
@@ -204,6 +228,59 @@ static PANEL_OPACITY: AtomicU32 = AtomicU32::new(80);
 /// Set the F9 background opacity on its next drawing, within 20% to 100%.
 pub fn ask_panel_opacity(percent: u32) {
     PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
+}
+
+/// Visual style / layout theme for the F10 in-game settings menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuStyle {
+    /// Default translucent Liquid Glass menu matching the Tequila launcher.
+    #[default]
+    Tequila,
+    /// Opt-in dark monochrome style matching the game's own pause/settings menu.
+    Game,
+}
+
+impl MenuStyle {
+    pub fn from_setting(value: Option<f64>) -> Self {
+        if value == Some(1.0) { Self::Game } else { Self::Tequila }
+    }
+
+    pub fn from_env_str(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "tequila" => Some(Self::Tequila),
+            "game" => Some(Self::Game),
+            _ => None,
+        }
+    }
+}
+
+const MENU_STYLE_UNSET: u32 = u32::MAX;
+static MENU_STYLE: AtomicU32 = AtomicU32::new(MENU_STYLE_UNSET);
+
+/// Switches the F10 settings menu style live. Triggers an immediate repaint
+/// and invalidates cached hit-testing layout if the menu is currently open.
+pub fn ask_menu_style(style: MenuStyle) {
+    let next = style as u32;
+    let prev = MENU_STYLE.swap(next, Ordering::Relaxed);
+    if prev != next {
+        *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut slot = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((number, _)) = slot.as_mut() {
+            *number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+    }
+}
+
+/// Active F10 settings menu style (respecting `LARP_F10_STYLE` before any live call).
+pub fn menu_style() -> MenuStyle {
+    match MENU_STYLE.load(Ordering::Relaxed) {
+        0 => MenuStyle::Tequila,
+        1 => MenuStyle::Game,
+        _ => std::env::var("LARP_F10_STYLE")
+            .ok()
+            .and_then(|s| MenuStyle::from_env_str(&s))
+            .unwrap_or(MenuStyle::Tequila),
+    }
 }
 
 /// The F9 background opacity as a fraction of the theme's glass.
@@ -386,16 +463,18 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
     }
     let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
     let panel = &guard.as_ref()?.1;
+    let style = menu_style();
     if !legacy_menu_forced() && tequila_ui::is_settings_menu(panel) {
         let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((size, layout)) = cached.as_ref()
+        if let Some((size, cached_style, layout)) = cached.as_ref()
             && *size == output
+            && *cached_style == style
         {
             return layout.slider_column(output.0, output.1, cursor, dragging);
         }
         drop(cached);
         let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
-        let layout = tequila_ui::MenuLayout::compute(&model, output.0, output.1)?;
+        let layout = tequila_ui::MenuLayout::compute_for_style(&model, output.0, output.1, style)?;
         return layout.slider_column(output.0, output.1, cursor, dragging);
     }
     slider_column(panel, output, cursor, dragging)
@@ -425,13 +504,14 @@ pub fn menu_hit(output: (u32, u32), cursor: [f32; 2]) -> Option<MenuHit> {
     if legacy_menu_forced() || !tequila_ui::is_settings_menu(panel) {
         return None;
     }
+    let style = menu_style();
     let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
     let hit = match cached.as_ref() {
-        Some((size, layout)) if *size == output => layout.hit_test(output.0, output.1, cursor),
+        Some((size, cached_style, layout)) if *size == output && *cached_style == style => layout.hit_test(output.0, output.1, cursor),
         _ => {
             drop(cached);
             let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
-            tequila_ui::MenuLayout::compute(&model, output.0, output.1)?.hit_test(output.0, output.1, cursor)
+            tequila_ui::MenuLayout::compute_for_style(&model, output.0, output.1, style)?.hit_test(output.0, output.1, cursor)
         }
     }?;
     Some(match hit {
@@ -887,7 +967,7 @@ fn paint(place: Place, panel: &Panel, [width, height]: [u32; 2], room: Room) -> 
     match place {
         Place::Middle if !legacy_menu_forced() && tequila_ui::is_settings_menu(panel) => {
             let (w, h, rgba, layout) = tequila_ui::paint_settings_panel_premul(panel, width, height)?;
-            *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+            *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), menu_style(), layout));
             Some(Image::of(w, h, &rgba, 0))
         }
         Place::Middle => Some(scale(panel, width, height)).filter(|&s| s > 0).map(|s| plain(Look::menu(s), 0)),

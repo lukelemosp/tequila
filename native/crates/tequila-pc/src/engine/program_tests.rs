@@ -122,6 +122,7 @@ const CHANGED: &[(usize, &str)] = &[
     (0x0358_D170, "the reflections' end"),
     (0x000A_8AE7, "how small an object the reflections keep"),
     (0x000A_8B7C, "how small an object the reflections keep, through an opening"),
+    (0x016E_FAB6, "RT scene fill for path traced plant shadows"),
     (0x01DF_5040, "the start of the levels of detail"),
     (0x0235_6CC2, "whether the pause menu has Exit Game"),
 ];
@@ -141,6 +142,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         // Match startup order. The audio queue must coexist with the decoder hooks.
         tequila_sound::install(laid.base, tequila_sound::Host::default()).unwrap();
         super::install(laid.base).unwrap();
+        super::install_weather(laid.base).unwrap();
         super::finish(laid.base, &laid.info);
         // Compared with a second one, which nothing has touched.
         let own = lay_out();
@@ -151,6 +153,7 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
             ("LARP_AUDIO_RING_8", &[0x5CC_ABB0, 0x3A_80B0, 0x3E_1500, 0x4DC_BC10, 0x43A_6B40, 0x43A_F57B][..]),
             ("LARP_PHONE_EXPOSURE", &[0x3C2_3680, 0x3C3_5F40]),
             ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
+            ("LARP_PC_HAND_OVER", &[0x2A_451D]),
         ] {
             let enabled = if option == "LARP_AUDIO_RING_8" { super::audio_cmd_ring::is_wanted() } else { super::enabled(option) };
             for &rva in sites {

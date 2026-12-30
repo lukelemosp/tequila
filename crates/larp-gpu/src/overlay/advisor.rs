@@ -941,7 +941,7 @@ pub(super) fn alert_panel(cause: Cause) -> Panel {
         .zip(tones)
         .map(|(text, tone)| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] })
         .collect();
-    Panel { columns: ALERT_COLUMNS, rows }
+    Panel { columns: ALERT_COLUMNS, rows, tabs: Vec::new(), active_tab: 0 }
 }
 
 fn bar_panel(diagnosis: &Diagnosis) -> Panel {
@@ -949,7 +949,7 @@ fn bar_panel(diagnosis: &Diagnosis) -> Panel {
         Span { column: 0, text: "Limiter:".into(), tone: Tone::Dim },
         Span { column: BAR_VALUE_AT, text: diagnosis.summary(), tone: diagnosis.tone() },
     ];
-    Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }] }
+    Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }], tabs: Vec::new(), active_tab: 0 }
 }
 
 /// The latest diagnosis, the raw sample it came from, and a generation number

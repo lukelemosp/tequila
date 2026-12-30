@@ -28,6 +28,8 @@ pub enum Source {
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up
     /// where `high`. The programs tell by it which structure a hit is in; they read nothing there.
     Address { slot: u8, entry: u32, high: bool },
+    /// A word of ours for the programs of the lamps' ray-traced shadows.
+    Lamps(super::recorder::lamp_history::Word),
     /// A word none of the finished programs asked for when this was written (its number, for the log).
     Other(u32),
 }
@@ -164,6 +166,8 @@ pub struct Plan {
     pub slot_entries: Vec<(u8, u32)>,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
+    /// Immutable layer CBV for marked HDR draws and dispatches.
+    pub reno4: Option<u32>,
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,

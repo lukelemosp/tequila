@@ -5,9 +5,9 @@
 //! dump, no screenshot and nothing made from the game's files ever goes in.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,9 +33,47 @@ const FORMAT: u32 = 1;
 const MOST_CRASHES: usize = 8;
 const STALL_LINES: usize = 300;
 const MOST_NATIVE_LOGS: usize = 4;
+/// Tail cap per extra runtime/mod log (OptiScaler, MFG-Unlocker, VISE, ReShade, etc.).
+const EXTRA_LOG_MAX_BYTES: u64 = 512 * 1024;
 /// So many reports are kept.
 const MOST_REPORTS: usize = 10;
 const PREFIX: &str = "tequila-report-";
+
+/// Allowlisted external runtime & mod logs/configs useful for diagnosing graphics, frame-gen, and mod issues.
+/// Checked case-insensitively across Tequila, Native, MFG, Mods/Plugins, Logs, and Game directories.
+const EXTRA_DIAGNOSTIC_FILES: &[&str] = &[
+    // OptiScaler, dlssg-to-xefg / dlssg-to-fsr3, FakeNvapi
+    "optiscaler.log",
+    "optiscaler.ini",
+    "dlssg_to_xefg.log",
+    "dlssg_to_fsr3.log",
+    "nvngx.log",
+    "fakenvapi.log",
+    "fakenvapi.ini",
+    // MFG-Unlocker & XeMFG
+    "mfg-unlocker.log",
+    "mfgunlocker.log",
+    "rtxmfg-universal.log",
+    "rtxmfg-universal.json",
+    "rtx40mfg-ui.ini",
+    "xemfg.log",
+    // Streamline & DLSS INT8
+    "sl.log",
+    "streamline.log",
+    "dlssg_sm86.log",
+    "nvngx_dlss.log",
+    // Mod loaders & common gameplay/graphics mods
+    "vise.log",
+    "vise.ini",
+    "vicehook.log",
+    "dinput8.log",
+    "winmm.log",
+    "reshade.log",
+    "dynamicweatherseasons.log",
+    "rain-fix.log",
+    "variableweather.log",
+    "truekeys.log",
+];
 
 /// What a report is made from.
 pub struct Request<'a> {
@@ -82,6 +120,78 @@ fn changed(path: &Path) -> Option<u64> {
 
 fn text_of(path: &Path) -> Option<String> {
     fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads a UTF-8 diagnostic text file, keeping at most the last `EXTRA_LOG_MAX_BYTES` bytes so huge
+/// third-party logs (OptiScaler, ReShade, VISE) stay fast and compact in the report zip.
+fn tail_text_of(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    if len <= EXTRA_LOG_MAX_BYTES {
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    file.seek(SeekFrom::End(-(EXTRA_LOG_MAX_BYTES as i64))).ok()?;
+    let mut bytes = Vec::with_capacity(EXTRA_LOG_MAX_BYTES as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    let lossy = String::from_utf8_lossy(&bytes);
+    let body = lossy.split_once('\n').map_or(lossy.as_ref(), |(_, rest)| rest);
+    Some(format!("[truncated to last {} KiB of {} KiB]\n{body}", EXTRA_LOG_MAX_BYTES / 1024, len / 1024))
+}
+
+fn is_extra_diagnostic_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    EXTRA_DIAGNOSTIC_FILES.iter().any(|allowed| *allowed == lower)
+}
+
+/// Collects allowlisted external runtime/mod logs & configs (OptiScaler, MFG-Unlocker, XeMFG,
+/// Streamline, VISE, ViceHook, ReShade, etc.) into `extras/<place>/<filename>`, anonymized.
+fn collect_extra_logs(files: &mut Files, base: &Path, config: Option<&Config>, anonymizer: &Anonymizer) {
+    let mut places: Vec<(&'static str, PathBuf)> = Vec::new();
+    let root = config
+        .and_then(|c| c.paths.larp_exe.parent().filter(|p| p.is_absolute()).map(Path::to_path_buf))
+        .unwrap_or_else(|| base.to_path_buf());
+    places.push(("root", root.clone()));
+    if base != root {
+        places.push(("launcher", base.to_path_buf()));
+    }
+    places.push(("native", root.join(native::FOLDER)));
+    places.push(("mfg", root.join("mfg")));
+    places.push(("mods", root.join("mods")));
+    places.push(("plugins", root.join("plugins")));
+    places.push(("logs", base.join("logs")));
+    if let Some(game) = config.map(|c| &c.paths.game_dir).filter(|p| p.is_absolute()) {
+        places.push(("game", game.clone()));
+        places.push(("game-bin", game.join("bin")));
+    }
+
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    for (place, dir) in places {
+        if !dir.is_dir() {
+            continue;
+        }
+        let canon_dir = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen_dirs.insert(canon_dir) {
+            continue;
+        }
+        let mut found = pcinfo::files(&dir, is_extra_diagnostic_file);
+        found.sort();
+        for path in found {
+            let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_files.insert(canon_file) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let Some(text) = tail_text_of(&path) else { continue };
+            let safe_name = anonymizer.clean(name);
+            files.text(format!("extras/{place}/{safe_name}"), &text, anonymizer);
+        }
+    }
 }
 
 /// The strings of `value` without what names the player. (Not its text as a whole: names of fields such as `token`
@@ -242,14 +352,53 @@ impl Files {
 /// Lets go of the oldest reports.
 fn tidy(folder: &Path) {
     let mut old = pcinfo::files(folder, is_report);
+    old.sort_by(|a, b| changed(a).unwrap_or(0).cmp(&changed(b).unwrap_or(0)).then_with(|| a.cmp(b)));
     old.truncate(old.len().saturating_sub(MOST_REPORTS));
     for path in old {
         let _ = fs::remove_file(path);
     }
 }
 
+fn report_version(version: &str) -> String {
+    let clean: String = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        .collect();
+    if clean.is_empty() || clean.contains("..") || clean.starts_with('.') || clean.ends_with('.') {
+        String::new()
+    } else {
+        clean
+    }
+}
+
+fn report_name(version: &str, stamp: &str) -> String {
+    let ver = report_version(version);
+    if ver.is_empty() {
+        format!("{PREFIX}{stamp}.zip")
+    } else {
+        format!("tequila-v{ver}-report-{stamp}.zip")
+    }
+}
+
+fn is_stamp(rest: &str) -> bool {
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
 fn is_report(name: &str) -> bool {
-    name.strip_prefix(PREFIX).and_then(|rest| rest.strip_suffix(".zip")).is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+    let Some(stem) = name.strip_suffix(".zip") else { return false };
+    if let Some(stamp) = stem.strip_prefix(PREFIX) {
+        return is_stamp(stamp);
+    }
+    let Some(rest) = stem.strip_prefix("tequila-v") else { return false };
+    let Some((ver, stamp)) = rest.split_once("-report-") else { return false };
+    !ver.is_empty()
+        && !ver.contains("..")
+        && !ver.starts_with('.')
+        && !ver.ends_with('.')
+        && ver.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && is_stamp(stamp)
 }
 
 /// The report `name` in the launcher's folder, for showing or copying it.
@@ -316,6 +465,7 @@ pub fn make(request: &Request) -> Result<Report> {
     }
     let (summary, _) = support::collect(request.base, request.hardware, request.launch_env, request.build_id)?;
     files.text("summary.txt", &summary, anonymizer);
+    collect_extra_logs(&mut files, request.base, config.as_ref(), anonymizer);
 
     let (mods, proxies) = config.as_ref().map(modules).unwrap_or_default();
     let time = now();
@@ -371,7 +521,7 @@ pub fn make(request: &Request) -> Result<Report> {
     let folder = folder(request.base);
     fs::create_dir_all(&folder).context("Creating the folder for reports")?;
     let stamp: String = sessions::stamp(time).replace('T', "-").chars().filter(|c| c.is_ascii_digit() || *c == '-').collect();
-    let name = format!("{PREFIX}{stamp}.zip");
+    let name = report_name(updater::CURRENT_VERSION, &stamp);
     let path = folder.join(&name);
     files.zip(&path)?;
     tidy(&folder);
@@ -492,18 +642,7 @@ pub fn copy(base: &Path, name: &str) -> Result<()> {
 /// Shows the report in its folder, ready to be dragged into a chat.
 pub fn show(base: &Path, name: &str) -> Result<()> {
     let path = path_of(base, name)?;
-    let explorer = std::env::var_os("WINDIR").map(PathBuf::from).context("The Windows folder could not be located")?.join("explorer.exe");
-    let mut command = process::command(explorer);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // (Explorer wants the quotes around the path alone.)
-        command.raw_arg(format!("/select,\"{}\"", path.display()));
-    }
-    #[cfg(not(windows))]
-    command.arg(path);
-    command.spawn().context("Opening the folder of the report")?;
-    Ok(())
+    process::show_in_folder(&path).context("Opening the folder of the report")
 }
 
 #[cfg(test)]
@@ -621,6 +760,42 @@ mod tests {
     }
 
     #[test]
+    fn extra_runtime_and_mod_logs_are_collected_and_anonymized() {
+        let (temp, anonymizer) = player();
+        let base = temp.path();
+        let native_dir = base.join("bin").join("native");
+        let mfg_dir = base.join("bin").join("mfg");
+        let game_dir = base.join("game");
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::create_dir_all(&mfg_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(native_dir.join("OptiScaler.log"), "OptiScaler v10 loaded for Jane Doe on JANES-RIG\n").unwrap();
+        fs::write(native_dir.join("OptiScaler.ini"), "[FrameGen]\nFGInput=nvngxfg\n").unwrap();
+        fs::write(mfg_dir.join("RTXMFG-Universal.json"), r#"{"multiplier":3,"xemfgStandalone":1}"#).unwrap();
+        fs::write(mfg_dir.join("MFGUnlocker.log"), "MFG initialized\n").unwrap();
+        fs::write(game_dir.join("vise.log"), "VISE started in C:\\Users\\Jane Doe\\game\n").unwrap();
+        // Non-allowlisted file must never be included.
+        fs::write(native_dir.join("secret-notes.txt"), "private secret\n").unwrap();
+
+        let report = make_for(base, &anonymizer).unwrap();
+        let files = opened(&path_of(base, &report.name).unwrap());
+        for expected in [
+            "extras/native/OptiScaler.log",
+            "extras/native/OptiScaler.ini",
+            "extras/mfg/RTXMFG-Universal.json",
+            "extras/mfg/MFGUnlocker.log",
+            "extras/game/vise.log",
+        ] {
+            assert!(files.contains_key(expected), "missing {expected}; got {:?}", files.keys().collect::<Vec<_>>());
+        }
+        assert!(!files.keys().any(|k| k.contains("secret-notes")));
+        let opti = String::from_utf8_lossy(&files["extras/native/OptiScaler.log"]).to_lowercase();
+        assert!(!opti.contains("jane") && !opti.contains("janes-rig"), "{opti}");
+        let vise = String::from_utf8_lossy(&files["extras/game/vise.log"]).to_lowercase();
+        assert!(!vise.contains("jane"), "{vise}");
+    }
+
+    #[test]
     fn a_first_start_without_anything_can_be_reported_too() {
         let temp = tempfile::tempdir().unwrap();
         let report = make_for(temp.path(), &Anonymizer::new(None, None)).unwrap();
@@ -640,7 +815,17 @@ mod tests {
         tidy(&reports);
         assert_eq!(fs::read_dir(&reports).unwrap().count(), MOST_REPORTS + 1);
         assert!(path_of(temp.path(), "tequila-report-20261226-100024.zip").is_ok());
-        for name in ["mine.zip", "tequila-report-20261226-100010.zip", r"..\..\x.zip", r"tequila-report-..\x.zip"] {
+        assert_eq!(report_name("0.8.3-rc1", "2026-12-29-071712"), "tequila-v0.8.3-rc1-report-2026-12-29-071712.zip");
+        assert!(is_report("tequila-v0.8.3-rc1-report-2026-12-29-071712.zip"));
+        assert!(is_report("tequila-v0.8.3-rc1-exp-report-2026-12-29-071712.zip"));
+        for name in [
+            "mine.zip",
+            "tequila-report-20261226-100010.zip",
+            r"..\..\x.zip",
+            r"tequila-report-..\x.zip",
+            "tequila-v..-report-20261226-100024.zip",
+            r"tequila-v0.8.3\..-report-20261226-100024.zip",
+        ] {
             assert!(path_of(temp.path(), name).is_err(), "{name}");
         }
     }

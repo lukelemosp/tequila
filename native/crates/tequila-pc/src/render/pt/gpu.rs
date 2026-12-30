@@ -774,7 +774,7 @@ fn valid(meta: &[scene::PtSlotMeta], slot: u32, kind: u8, len: u32) -> bool {
 
 struct Prepared {
     words: [u32; camera::WORDS],
-    sun: [u64; 6],
+    sun: [u64; 8],
     bindless: [u64; 4],
     bounce: [Handle; 10],
     reuse: Option<reuse::Work>,
@@ -800,7 +800,7 @@ fn prepare(
     let v = &r.views;
     let constants = slot.upload.va;
     let mut words = frame.words();
-    let mut sun = [constants; 6];
+    let mut sun = [constants; 8];
     let mut bindless = [constants; 4];
     let mut bounce = [Handle::default(); 10];
     let mut work = None;
@@ -832,12 +832,15 @@ fn prepare(
             (0, 0),
             (RAW, 16),
             (RAW, 4),
-            (RAW, 8),
+            (RAW, 584),
         ];
         for (slot, (kind, min)) in live.bounce.iter_mut().zip(expected) {
             if kind == 0 || !valid(meta, *slot, kind, min) {
                 *slot = 0;
             }
+        }
+        if !frame.params.sun_clouds {
+            live.bounce[9] = 0;
         }
         let ic = !live.bounce[..4].contains(&0);
         if split && !ic {
@@ -871,6 +874,50 @@ fn prepare(
             for (i, slot) in live.textures.into_iter().enumerate() {
                 if valid(meta, slot, TEX, 0) {
                     words[48 + i] = slot;
+                }
+            }
+            if frame.params.sun_clouds {
+                words[47] |= 16;
+                let tex_ok = valid(meta, live.cloud_texture, TEX, 0);
+                let buf_bytes = live.cloud_buffers[0].1;
+                let proj_bytes = live.cloud_buffers[1].1;
+                let buf_addr = (buf_bytes >= sun::CLOUD_BUF_MIN_BYTES)
+                    .then(|| address(r, live.cloud_buffers[0].0, sun::CLOUD_BUF_MIN_BYTES))
+                    .flatten();
+                let proj_addr = (proj_bytes >= sun::CLOUD_PROJ_MIN_BYTES)
+                    .then(|| address(r, live.cloud_buffers[1].0, sun::CLOUD_PROJ_MIN_BYTES))
+                    .flatten();
+                if tex_ok
+                    && let (Some(cloud_buf), Some(cloud_proj)) = (buf_addr, proj_addr)
+                {
+                    sun[6] = cloud_buf;
+                    sun[7] = cloud_proj;
+                    words[47] |= 8;
+                    words[53] = live.cloud_texture;
+                    static CLOUD_OK: std::sync::Once = std::sync::Once::new();
+                    CLOUD_OK.call_once(|| {
+                        tracing::info!(
+                            tex = live.cloud_texture,
+                            tiled = live.cloud_from_tiled,
+                            buf_bytes,
+                            proj_bytes,
+                            "Native PT: sun cloud shadows bound"
+                        );
+                    });
+                } else {
+                    static CLOUD_MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if CLOUD_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 4 {
+                        tracing::warn!(
+                            tex = live.cloud_texture,
+                            tex_ok,
+                            tiled = live.cloud_from_tiled,
+                            buf_bytes,
+                            proj_bytes,
+                            buf_addr = buf_addr.is_some(),
+                            proj_addr = proj_addr.is_some(),
+                            "Native PT: sun cloud shadows unavailable, retaining stock sun shadow mask"
+                        );
+                    }
                 }
             }
         } else {
@@ -941,6 +988,12 @@ fn prepare(
                 if !probe && exp.is_none() {
                     return Err("PT exposure missing".into());
                 }
+                let sun_clouds_slot = if frame.params.sun_clouds && live.bounce[9] != 0 {
+                    words[23] |= camera::SUN_CLOUDS_BOUND;
+                    live.bounce[9]
+                } else {
+                    0
+                };
                 let cb = scene::PtSceneMetaCbv {
                     hit_record_count: u32::from(h.hit_record_count),
                     slot_meta_count: slot_count,
@@ -953,6 +1006,7 @@ fn prepare(
                     ic_table_slot: live.bounce[1],
                     ic_sh_slot: live.bounce[2],
                     ic_depth_slot: live.bounce[3],
+                    sun_clouds_slot,
                     supported_bins: scene::supported_bins_standard(),
                     ..Default::default()
                 };
@@ -1639,7 +1693,7 @@ mod tests {
                 };
                 let prepared = Prepared {
                     words: frame.words(),
-                    sun: [slot.upload.va; 6],
+                    sun: [slot.upload.va; 8],
                     bindless: [0; 4],
                     bounce,
                     reuse: None,
@@ -1749,6 +1803,126 @@ mod tests {
             assert!((is - light).abs() < 0.02 * light, "{name}: light {is}");
             assert!(boil < boils, "{name} boils: {boil}");
             assert!(pattern < stays, "{name} keeps a pattern: {pattern}");
+        }
+
+        // Verify cloud shadow attenuation in pt_sun_shadow:
+        // 1. Camera-relative projection with non-zero eye (must ignore sun_eye).
+        // 2. Out-of-bounds fallback to k.x.
+        // 3. Safety-net: SUN_CLOUDS_REQUIRED without SUN_CLOUDS_VALID preserves stock mask.
+        let cloud_tex = make(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            &[0x00, 0x00, 0x00, 0x3c, 0x00, 0x49, 0x00, 0x00], // (0.0, 1.0, 10.0, 0.0)
+        );
+        let cloud_slot = 20u32;
+        write_srv(
+            device,
+            &cloud_tex,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            cpu(cloud_slot),
+        );
+        let cloud_buf = Mapped::new(device, 1024).unwrap();
+        let cloud_proj = Mapped::new(device, 1024).unwrap();
+        let stock_sun = make(DXGI_FORMAT_R8_UNORM, &[255]);
+        let stock_dark = make(DXGI_FORMAT_R8_UNORM, &[51]);
+        for (label, clouds_valid, in_bounds, kx, ky, expected_mask) in [
+            ("cam_rel_nonzero_eye", true, true, 0.9f32, 0.0f32, (-2.0f32).exp().sqrt()),
+            ("oob_fallback_kx", true, false, 0.25f32, 0.0f32, 0.5f32),
+            ("required_without_valid_keeps_stock", false, true, 0.9f32, 0.0f32, 51.0f32 / 255.0f32),
+        ] {
+            let sun_in = if clouds_valid { &stock_sun } else { &stock_dark };
+            let reads_sun = [
+                (&depth, DXGI_FORMAT_R32_FLOAT),
+                (&facing, DXGI_FORMAT_R8G8B8A8_UNORM),
+                (sun_in, DXGI_FORMAT_R8_UNORM),
+            ];
+            unsafe {
+                let cb = std::slice::from_raw_parts_mut(cloud_buf.cpu as *mut u32, 1024 / 4);
+                cb.fill(0);
+                cb[580 / 4] = kx.to_bits();
+                cb[584 / 4] = ky.to_bits();
+                let cp = std::slice::from_raw_parts_mut(cloud_proj.cpu as *mut u32, 1024 / 4);
+                cp.fill(0);
+                let (u, v, cz) = if in_bounds { (0.5f32, 0.5f32, 2.0f32) } else { (2.0f32, 2.0f32, 0.0f32) };
+                cp[528 / 4 + 3] = u.to_bits();
+                cp[544 / 4 + 3] = v.to_bits();
+                cp[560 / 4 + 3] = cz.to_bits();
+            }
+            let out = passes::texture(device, size, DXGI_FORMAT_R8_UNORM).unwrap();
+            let mut slot = Slot::new(device, Lane::Sun, size).unwrap();
+            let target = slot.target(device, &reads_sun, &out).unwrap();
+            write_views(device, reads_sun, (&target, DXGI_FORMAT_R8_UNORM), cpu);
+            let params = super::super::config::Params::default();
+            let frame = Frame {
+                lane: Lane::Sun,
+                lens: camera::Lens {
+                    rays: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                    depth: [1., 1., 0.01],
+                    inv_size: [1. / 32.; 2],
+                    jitter: [0.; 2],
+                    depth_inverted: true,
+                },
+                size,
+                to_sun: [0., 0., -1.],
+                sun_color: [0.; 3],
+                bound: camera::FAR_BOUND | camera::STOCK_HITS,
+                index: 120,
+                seconds: 0.,
+                params: &params,
+                shifts: Default::default(),
+                near_radius: 250.,
+                eye: Some([100.0, 0.0, 100.0]),
+                standalone: None,
+            };
+            let mut words = frame.words();
+            words[47] |= if clouds_valid { 8 | 16 } else { 16 };
+            words[53] = cloud_slot;
+            for (w, v) in words[56..59].iter_mut().zip([100.0f32, 0.0, 100.0]) {
+                *w = v.to_bits();
+            }
+            let mut sun_vas = [slot.upload.va; 8];
+            sun_vas[6] = cloud_buf.va;
+            sun_vas[7] = cloud_proj.va;
+            let prepared = Prepared {
+                words,
+                sun: sun_vas,
+                bindless: [0; 4],
+                bounce,
+                reuse: None,
+                shader: 0,
+            };
+            slot.programs = vec![Arc::new(make_pass(device, LIVE_SHADERS[0].1).unwrap())];
+            gpu.run(|list| {
+                unsafe {
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                }
+                for (t, _) in reads_sun {
+                    turn(list, t, Is::Home, Is::Read);
+                }
+                turn(list, &cloud_tex, Is::Home, Is::Read);
+                turn(list, &target, Is::Home, Is::Written);
+                prepared.encode(list, &slot, scene, [0, 1, 2, 3].map(card));
+                for (t, _) in reads_sun {
+                    turn(list, t, Is::Read, Is::Home);
+                }
+                turn(list, &cloud_tex, Is::Read, Is::Home);
+                turn(list, &target, Is::Written, Is::Home);
+                slot.finish(list, &target, &out);
+            });
+            let read = committed(device, D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_FLAG_NONE);
+            gpu.copy_rows(&out, &read, DXGI_FORMAT_R8_UNORM, size, 256, false);
+            let mut p = std::ptr::null_mut();
+            unsafe {
+                read.Map(0, None, Some(&mut p)).unwrap();
+                let rows = std::slice::from_raw_parts(p.cast::<u8>(), 8192).chunks_exact(256);
+                let avg: f32 = rows.flat_map(|row| &row[..32]).map(|&v| f32::from(v) / 255.0).sum::<f32>() / 1024.0;
+                assert!(
+                    (avg - expected_mask).abs() < 0.02,
+                    "cloud shadow {label}: got {avg}, expected {expected_mask}"
+                );
+                read.Unmap(0, Some(&D3D12_RANGE::default()));
+            }
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
     }
 }

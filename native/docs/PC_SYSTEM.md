@@ -123,6 +123,56 @@ keeper of settings is asked by once a frame, whether there is anything to do (+0
 new values in it goes to the keeper's own function for that, the way the console's menus would do it, and it makes them current when it is time. It is
 given one change at a time: while a former one still waits, the next one does too.
 
+### Tree distance
+
+In Native, `tree_quality` controls how far trees stay 3D and how far they keep their finer meshes.
+Default, Low and Medium keep the original distances. High uses 1.5× and Ultra uses 2×.
+For a tree that normally switches to a flat picture at 60 m, the new transition is at 90 m or 120 m
+before the scene's draw scale. Longer distances can increase drawing and memory costs.
+`imposter_quality` controls the detail of the flat pictures independently.
+
+The mesh steps follow menu changes during play, stopping short of the last mesh's end.
+**Restart after changing tree quality to move the 3D transition.** The map stores the distance
+when it creates each tree. Pictures still load at the original distance so they remain available
+while nearby models stream in.
+
+Two environment variables override these distances independently at launch.
+
+| Variable | What it changes | Values |
+|---|---|---|
+| `LARP_TREE_REACH` | Where 3D trees give way to pictures | `auto` (startup quality), `1.5`, `2`, `0` or `off` (original distance) |
+| `LARP_TREE_DISTANCE` | Steps between finer and coarser meshes | `auto` (live quality), `1.5`, `2`, `0` or `off` (original steps) |
+
+Unset variables use `auto`. Set both to `0` to restore both original distances. At 1× reach
+Native skips the extra map, batch and streaming hooks. If any required retail instruction or
+table entry differs, the settings safety limit stays in place.
+
+### Texture distance and driving
+
+Draw Distance (`draw_scale`) scales the original values of `tex_lod_scale_global`, `tex_lod_scale_buildings`,
+`tex_lod_scale_objects`, `tex_lod_scale_hd`, `tex_lod_scale_orphan_hd` and `tex_lod_scale_mat_high` at startup and on live changes.
+An explicit value wins for that field. The first five accept numbers from 0.25 to 4 and high materials accept 0.0625 to 1,
+including values between menu steps. Distant models and the lower material tiers keep their own settings.
+The title multiplies the applicable global, object type, model and material scales together. Raising several can cost considerable VRAM.
+
+Both `[picture]` and `[untested]` work. For these six keys the last valid number wins even if a generated `default` follows it.
+Resetting a key in the menu comments out earlier copies so the reset survives a restart. The launcher can reset untested keys
+when applying a preset. Check the first engine settings line in the log for the actual values sent to the title.
+
+The separate `texture streaming` log line gives the requested multiplier, what the memory budget allows and the current multiplier.
+The sampler bias log reports how textures are sampled and can stay at −0.585 at DLSS Quality when streaming reaches farther.
+With room to spare, automatic streaming targets about 2.9× at Quality, 3.3× at Balanced and 3.9× at Performance.
+It returns to 1× at native resolution or with `mip_bias = off`. `auto-soft` uses only the render-size correction.
+Mode changes move at 0.25 mip per second. A small memory budget or a 7 to under 10 GiB card halves the extra mip levels,
+so the boost cannot exceed 2×. Unknown capacity, less than 7 GiB or tight VRAM removes the boost immediately.
+After pressure clears, recovery waits eight seconds and ramps up again. These limits also apply to fixed multipliers.
+
+With `sharper_textures = default`, Native uses automatic distance and soft driving limits. Explicit `on` uses automatic distance and
+fine driving detail. Explicit `off` keeps the game's rules. The environment can override either choice independently.
+Soft mode spreads the limit for objects smaller than 7 m over 28 to 33.6 m/s, allowing grade 2 on small objects and grade 3
+on larger ones. Fine mode allows the requested grade. With tight VRAM both use the game's upgrade limits while retaining
+already loaded detail. The engine can still request a downgrade. Neither mode changes the order of disk reads.
+
 ### First-person shortcut
 
 Open **F10**, go to **HDR & FX** and confirm a **First-person shortcut** to use it immediately. The menu saves `pad_first_person` in `settings.ini`. The environment variable `LARP_PAD_FIRST_PERSON` takes precedence over the file.
@@ -168,18 +218,43 @@ A fully held trigger reserves the two button combinations for gameplay. After Sq
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `weather`, `rain` | only when asked for |
 
+### Model detail distances
+
+Set these Native environment variables before launch. They control when a visible object switches to a coarser mesh. The output height is the height of the game picture before any window scaling, independent of the internal DLSS, FSR or XeSS render size.
+
+| Variable | Default | Override |
+|---|---|---|
+| `LARP_MODEL_DETAIL` | Output height divided by 1080, from 1× to 2×. Unknown or smaller outputs keep 1×. | `1` to `2`, including fractional values. `1`, `0` or `off` keeps the game's distances. |
+| `LARP_NEAR_BUILDINGS` | 1×. Real buildings give way to their simpler stand-ins at the usual distance. | `1` to `3`. Larger values can increase memory use and rendering cost. `0` or `off` restores 1×. |
+| `LARP_PEOPLE_DETAIL` | Follows the requested model factor. | `1` to `2` for bodies, faces and clothes. `game`, `off` or `0` keeps the game's distances. Crowd limits and simulation distances stay unchanged. |
+
+At 2560×1440 the default model factor is about 1.33×, at 3840×1620 it is 1.5×, and at 3840×2160 it is 2×. Finer meshes can cost more triangles. The existing `draw_scale` and `lod_scale` still control overall draw distance.
+
+The model and building factors are applied when a world starts. Disabling that hook with `LARP_DRAW_DISTANCE_AT_START=0` leaves both at the game's values. Model scaling also requires the tree and group distance hooks so that groups and their shadows agree with mesh selection. Pedestrian distances are applied separately when the game loads its data.
+
 ### Retail 1.0.2.1 switches
 
 These Native changes are enabled by default. Set a switch to `0` before launch to opt out. A mismatch at a required site leaves the original behavior in place. If a partial installation cannot be undone, startup stops.
 
 | Variable | Behavior |
 |---|---|
+| `LARP_FADE_IN` | Fade in houses, walls and props that finish loading in sight. The engine adds 17 opacity units per frame for 15 frames. Intermediate levels keep their original behavior so coarse roads and walls can clear. Set to `0` or `off` to restore the original mask and five-frame step. |
+| `LARP_LOD_GRADIENT` | Blend standalone meshes over 400 ms. The camera must move 3% inside the boundary to switch back to finer detail. Group bands cover 25% of the distance to each boundary, limited by the gap between levels and respecting wider authored fades. A rotating 16-step CPU mask slips one phase every 32 pictures to break repetition with DLSS jitter. Set to `0` or `off` to restore the original transitions. Tree quality and imposter distances remain independent. |
+| `LARP_PC_VISIBLE_GUARD` | Keep concurrent writers within the 47,500 visible records and 5,500 batch entries. A batch uses the remaining space. Excess objects are skipped for this frame and logged at increasing intervals. In-flight reservations can leave a few slots unused near the limit. Draw distances and detail settings stay unchanged. |
+| `LARP_PC_EARLY_HEAPS` | If a loading-screen allocation sees an uninitialized frame heap, wait up to ten seconds for its layout and retry from either end before the assertion lock. A full heap or timeout follows the original failure path. |
+| `LARP_SHARED_PAGES` | When a resolution or DLSS change rebuilds render targets, index their 64 KiB pages to find overlaps. The engine still builds the same ordered barrier lists. Small lists and page IDs outside the index use exact comparisons. |
 | `LARP_AUDIO_RING_8` | Give the frame audio client eight command slots. An allocation failure keeps the original two. |
+| `LARP_DRAW_TEXTURE_DISTANCE` | Set to `0` or `off` to restore the previous Draw Distance and texture INI rules. |
+| `LARP_TEXTURE_DISTANCE` | `auto` follows the upscaler. A number from `1` to `4` sets the multiplier. `game` means 1×. `0` or `off` restores the previous Sharper Textures scaling. |
+| `LARP_TEXTURES_AT_SPEED` | `soft` or `1`, `fine` or `2`, or `game` for the original driving limit. `0` or `off` restores the previous Sharper Textures behavior. |
 | `LARP_PHONE_EXPOSURE` | Keep exposure adaptation running when the phone opens or closes. Other modifiers retain their reset. |
 | `LARP_BUFFER_DEADLINE` | Count the save buffer allowance in unpaused milliseconds. The original 100 frames at 30 FPS allow about 3.33 seconds at any frame rate. |
+| `LARP_TREE_CHANGE` | Keep the distant picture behind a tree that loads in view during its 12-frame transition. Standalone trees, walls, houses and props in model batches use their individual CPU fades. Trees with a radius over 8 m keep their mesh up to 40 m farther to close the gap before the picture appears. Set `0` or `off` to disable all three changes. The existing `LARP_TREE_FADE` and `LARP_TREE_FAR_FADE` controls remain independent. |
 | `LARP_BVH_LARGE_POOL` | Use the 1,024-entry moving-object pool on cards with at least 10 GiB of dedicated memory. Smaller cards and unknown capacities keep the original allocation. |
 | `LARP_RT_FAR_OBJECTS` | Opt-in (`1`; off by default from 0.8.1). Take moving objects (cars, people) into the ray-traced reflections from 1 degree of apparent size on, at every ray-tracing structure quality. The original is 2 degrees at Low and 1.5 from Medium to Ultra. |
-| `LARP_RT_STEADY_OBJECTS` | Cars and people at the edge of the ray-traced reflections stay in them. The engine drops an object from the ray-traced scene in one frame when its angular size falls below a fixed number, so the sway of a standing player's camera could take a parked car's reflection off a wet road and bring it back every second or so. With this, one that is in stays until it is 15 percent below that number. Nothing comes in earlier than before. |
+| `LARP_RT_TREE_DISTANCE` | On (`4`; `2`, `3`; `0`: the title's own). In the scene the rays are traced in, a tree keeps its mesh at least that many times the distance of its kind before its flat stand-in takes over, so reflected trees are trees and not blocks. The picture itself and all other objects stay as they are. |
+| `LARP_TREE_FADE` | On (10 m). The dither crossfade between a tree's flat stand-in and its mesh runs over this many metres, not the title's 5. `0`, `5` or `off`: the title's own. `15`: 15 m. A number above 15 asks for a longer band, at most 100 m; only 10 and 15 m use the title's own constants, and longer bands have not been tried in the game. Other values count as unset. The distance at which the stand-in takes over stays as it is. |
+| `LARP_RT_STEADY_OBJECTS` | Objects at the edge of the ray-traced reflections stay in them. The engine drops an object from the ray-traced scene in one frame when its angular size falls below a fixed number, so the sway of a standing player's camera could take a parked car off a wet road, or a post out of the reflection in a window, and bring it back every second or so. With this, a car or a person that is in stays until it is 15 percent below that number, and anything else until it is 8 percent below. Nothing comes in earlier than before. |
 | `LARP_RT_ROOM` | More room for ray-tracing structures. At Low (what Series S has), a frame has room for as many corners of moving objects as at Medium: 3,145,728 instead of 1,048,576, for 40 MiB of the card's memory. Without it, cars can leave the ray-traced reflections while others are near the camera. At Medium and High, cards with at least 9 GiB get the pool Ultra has. |
 | `LARP_LOADING_FPS` | Limit loading and front-end screens to 60 FPS. Use 1 to 1000 to choose a limit or 0 to disable it. Gameplay, the pause menu, benchmarks and scripted runs retain their own pacing. |
 
@@ -330,6 +405,8 @@ cards under Wine (3000 MiB), or a figure of the player's lower it by the same ra
 files with programs leaves the game's working set, 4 MiB at a time. `LARP_RAM_TRIM`: `driver-cache` (this), `soft` (other files that are only read as
 well, and also when the game has two fifths of the PC's memory, 6 to 20 GB), `whole` (everything at once, at most every 30 s), `off`. Nothing goes while a
 pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s for other files when memory is short). The log says "memory went back".
+Where less than 2 GiB are free, the renderer asks for it (`trim::pressed`): then two seconds of quiet are enough, and other files that are only read go too.
+It looks at every address a file may be mapped at. (It began at 1 TiB, and the driver's files can lie below that: then nothing went back.)
 
 `LARP_AUDIO_HEAP_LOCK=1` (or Tequila's `LARP_AUDIO_LOCK=1`) holds the block with the sounds' waves in memory (`tequila-sound/src/memory.rs`).
 
@@ -415,6 +492,10 @@ them away; it is kept and never called.
 A crash is written down first; then the same is done as far as it goes, by a thread of its own that is waited for four seconds: whoever crashed may hold
 what the others need. When the game has made no progress for half a minute, a thread of the engine's ends it by a crash on purpose (it writes to address
 nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where every thread is (`larp_loader::dump_stacks`).
+
+`engine/title_code.rs` and the nine files that use it put guards into the title's code where it was seen to end: a pool of events two threads read at once,
+a vehicle's distances with no model behind them, an interior without bounds, entities and lists that went meanwhile, and the like; each file says which.
+Each compares the code it was written for first and is left out where it differs; the log says so of every one. `LARP_PC_GAME_GUARDS=0`: none of them.
 
 ## Threads
 
@@ -511,6 +592,9 @@ stands between the engine and Windows, and no thread of ours stays for it.
 | `audio_cores` | `LARP_AUDIO_CORES` | fast | As above, from the next start on. |
 | `audio_realtime` | `LARP_AUDIO_REALTIME=1` | off | The decoding threads are under "Pro Audio" too, a step below the mixer, from the next start on. |
 
+The engine used to begin its output anew when any device went away, and when any became the usual one, microphones too. It now hears only of what concerns
+the output it plays on (`endpoint.rs`), for some receivers and soundbars stay silent after a new beginning. `LARP_AUDIO_RESTART_ANY=1`: of everything, as before.
+
 A 5.1 output whose surround loudspeakers are behind the listener gets the sound of the sides there (`LARP_AUDIO_51_REMAP=0`: not), and the four channels
 of a DualSense are taken for headphones, as two of them shake it. `LARP_AUDIO_PROXY=0` leaves every output as it is: then there is no choice of loudspeakers, volume
 or muting.
@@ -552,6 +636,7 @@ have to stay as they are. Everything else in the log says it in its own.
 |---|---|
 | Unit tests | All: `cargo test --release --locked -p tequila-pc --lib -- --test-threads=1` (some measure time or the processor's work, and fail now and then beside others or on a busy PC). Parts: `cargo test -p tequila-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p tequila-input -p tequila-sound` |
 | Input's places against the exe | `TEQUILA_TEST_PROGRAM=<exe>`, `cargo test -p tequila-input program_tests -- --ignored` |
+| Visible list, frame heaps and page overlap | Set `TEQUILA_TEST_PROGRAM` to the retail exe. From `native/`, run `cargo test --locked -p tequila-pc --lib -- engine::visible:: engine::early:: engine::shared_pages:: --test-threads=1 --include-ignored --nocapture`. The image tests run isolated routines on private copies and time the forward overlap scan over 65,000 synthetic page entries. |
 | The table against the exe | `TEQUILA_TEST_PROGRAM=<exe>`, `--ignored the_table_is_the_programs` |
 | The trainer's places against the exe | the same, `--ignored every_place_is_the_programs` |
 | The program made from the exe | the same, `--ignored the_games_exe_becomes` |

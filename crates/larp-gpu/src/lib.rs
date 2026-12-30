@@ -133,6 +133,7 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod reno4;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
@@ -194,6 +195,7 @@ mod stall;
 mod busythreads;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
+pub(crate) mod stream6;
 pub mod streamed;
 #[allow(dead_code)]
 pub(crate) mod keptagain;

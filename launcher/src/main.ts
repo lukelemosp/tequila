@@ -11,6 +11,11 @@ import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setL
 import { initPicker } from './picker/picker'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
+import { hasReleaseNotes } from './release-notes'
+import { formatPlaytime, formatSessionElapsed, livePlaytime } from './playtime'
+import { CUSTOM_RES_BOUNDS, parseCustomResolution } from './custom-resolution'
+import { closeReleaseNotes, openReleaseNotes } from './release-notes-dialog'
+import { askBeforeReset } from './reset-dialog'
 import { allowsNative, recommendedPresetFor, upscalerModeChoices } from './preset'
 import { playSignatureSplash } from './splash'
 import {
@@ -19,20 +24,30 @@ import {
   advancedGroups,
   advancedOverrideFields,
   autoCenterOptions,
+  cameraFields,
   friendlyDescriptions,
   aspectRatios,
+  frameGenFields,
   gameTabLaunchFields,
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
+  hdrColorFields,
   icons,
+  interfaceOverlayFields,
   isBinarySwitchDef,
   keybindGroups,
   launchFields,
+  nativeBadgeKeys,
   nativeNotes,
   nativeOnlyFields,
+  neuralRenderingFields,
   pathFields,
   postfxFields,
+  rayTracingCoreFields,
+  rayTracingFallbackFields,
+  rayTracingHwFields,
+  rayTracingTabFields,
   worldFields,
   promptStyleOptions,
   resolutionAspect,
@@ -42,11 +57,13 @@ import {
   settingsTabs,
   sprintModeOptions,
   soundTabFields,
+  upscalingCoreFields,
   upscalingTabFields,
   type LaunchFieldMeta,
   type LaunchOptions,
   type SegmentedOption,
 } from './controls'
+import { PAD_BUTTONS, chordProblem, createChordCapture, heldButtons, parseChord, toggleChordButton } from './pad-chord'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -73,6 +90,7 @@ import type {
   AudioOutput,
   DiscordRpcStatus,
   Hardware,
+  LaunchCommandPreview,
   LiveTelemetry,
   LogFilter,
   LogLine,
@@ -83,11 +101,13 @@ import type {
   Package,
   PathCheckState,
   Paths,
+  Playtime,
   PresetId,
   ProblemReport,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
+  ReleaseEntry,
   RuntimeProgress,
   SaveSource,
   SetupCheck,
@@ -143,6 +163,8 @@ const TITLE_CASE: Values = {
   default: 'Auto',
   borderless: 'Borderless',
   windowed: 'Windowed',
+  centered: 'Centered',
+  'screen edges': 'Screen edges',
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',
@@ -177,6 +199,15 @@ const app = document.querySelector<HTMLDivElement>('#app')!
 /* Application State */
 let boot: Bootstrap
 let config: Config
+let playtime: Playtime = {
+  totalSeconds: 0,
+  sessions: 0,
+  lastPlayedAt: null,
+  lastSessionSeconds: 0,
+  activeSessionSeconds: null,
+  sessionStartedAtMs: null,
+}
+let playtimeTimer: number | undefined
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
 let values: Values = {}
@@ -195,6 +226,15 @@ let updateOutdated = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let releasesList: ReleaseEntry[] | null = null
+let releasesLoading = false
+let releasesError = ''
+let selectedReleaseTag = ''
+let autoPlayTriggered = false
+let customResOpen = false
+let customResDraftW: string | null = null
+let customResDraftH: string | null = null
+let customResError = ''
 let reportBusy = false
 let lastReportName = ''
 let packages: Package[] = []
@@ -202,8 +242,11 @@ let runtimesChecked = false
 let runtimeRequest = 0
 let settingsRequest = 0
 let hasSettingsBackup = false
+/** The launch options as they were before "Reset all", while what it saved is still the last backup. */
+let launchBeforeReset: LaunchOptions | null = null
 let presetBusy = false
 let ps5PresetValues: Values | null = null
+let ps5RtPresetValues: Values | null = null
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<boolean> = Promise.resolve(true)
 let pendingSettingWrites: Values = {}
@@ -388,6 +431,30 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
+function optiscalerXefgStackState(): {
+  checked: boolean
+  optiscalerReady: boolean
+  pluginReady: boolean
+  xessReady: boolean
+  missingIds: string[]
+} {
+  if (!runtimesChecked || packages.length === 0) {
+    return { checked: false, optiscalerReady: false, pluginReady: false, xessReady: false, missingIds: [] }
+  }
+  const ok = (id: string) => {
+    const p = packages.find(pkg => pkg.id === id)
+    return !!p && p.status !== 'Missing'
+  }
+  const optiscalerReady = ok('optiscaler')
+  const pluginReady = ok('dlssg-to-xefg')
+  const xessReady = ok('xess')
+  const missingIds: string[] = []
+  if (!optiscalerReady) missingIds.push('optiscaler')
+  if (!pluginReady) missingIds.push('dlssg-to-xefg')
+  if (!xessReady) missingIds.push('xess')
+  return { checked: true, optiscalerReady, pluginReady, xessReady, missingIds }
+}
+
 function dlssFgStackState(): {
   checked: boolean
   dlssReady: boolean
@@ -482,6 +549,9 @@ function getFieldDimState(key: string): DimState {
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
   }
+  if (key === 'asyncCompute' && config.launch.engine === 'native' && config.launch.waterSparkles) {
+    return { disabled: true, offHint: 'Off while the water sparkle workaround is active. Your saved preference is preserved.' }
+  }
   if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
     return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
   }
@@ -491,11 +561,21 @@ function getFieldDimState(key: string): DimState {
     if (config.launch.dlssInt8 === 'off') return { disabled: true, offHint: 'Turn on DLSS INT8 Acceleration above to choose its engine.' }
     if (fgOff || gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
+  if (key === 'optiscalerXefg') {
+    if (hardware?.gpu && !isNvidiaGpu()) return { disabled: true, offHint: 'Targeted at NVIDIA RTX 20/30 series GPUs.' }
+  }
+  if (key === 'optiscalerXefgMultiplier') {
+    const opti = getFieldDimState('optiscalerXefg')
+    if (opti.disabled) return opti
+    if (!config.launch.optiscalerXefg) return { disabled: true, offHint: 'Turn on OptiScaler + dlssg-to-xefg MFG above to choose the multiplier.' }
+  }
   if (key === 'xemfgStandalone') {
+    if (config.launch.optiscalerXefg) return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
     if (config.launch.dlssInt8 !== 'off') return { disabled: true, offHint: 'Not together with DLSS INT8. Choose XeSS as its frame generation engine instead.' }
     if (!fgOff && (gen === 'fsr' || gen === 'xess')) return { disabled: true, offHint: 'Turn off FSR or XeSS Frame Generation to use XeMFG.' }
   }
   if (key === 'useMfgUnlocker') {
+    if (config.launch.optiscalerXefg) return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
     // (XeMFG needs no Frame Generation of the game's.)
     if (fgOff && config.launch.xemfgStandalone) return { disabled: false }
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
@@ -889,7 +969,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = key === 'audio_device'
     ? keepAudioDeviceName(nextValue)
-    : key === 'audio_volume' ? formatSliderReadout(key, nextValue).text
+    : SLIDER_KEYS.has(key) ? formatSliderReadout(key, nextValue).text
     : nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
@@ -1268,7 +1348,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"], [data-action="install-optiscaler-xefg"]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
@@ -1277,6 +1357,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="replay-intro"]')) {
     btn.disabled = gameRuns()
   }
+  updateResetButtons()
 }
 
 /* ============================================================================
@@ -1306,6 +1387,20 @@ function renderSegmentedHtml(
     .join('')}</div>`
 }
 
+const SLIDER_KEYS = new Set([
+  'upscaler_sharpening',
+  'gamma',
+  'audio_volume',
+  'color_temperature',
+  'yellow_filter',
+  'first_person_fov',
+  'nr_intensity',
+  'nr_structure',
+  'nr_tone',
+  'nr_color_tone',
+  'neural_rendering_scale',
+])
+
 function formatSliderReadout(
   key: string,
   val: string,
@@ -1329,6 +1424,41 @@ function formatSliderReadout(
     const percent = val === 'default' ? 100 : Math.min(100, Math.max(0, Number.parseInt(val, 10) || 0))
     return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 0, max: 20, pct: percent }
   }
+  if (key === 'color_temperature') {
+    if (val === 'default' || val === '0%') return { text: '0%', isDefault: val === 'default', index: 100, min: 0, max: 200, pct: 50 }
+    const parsed = Number.parseInt(val, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(100, Math.max(-100, parsed)) : 0
+    return {
+      text: clamped > 0 ? `+${clamped}%` : `${clamped}%`,
+      isDefault: false,
+      index: clamped + 100,
+      min: 0,
+      max: 200,
+      pct: ((clamped + 100) / 200) * 100,
+    }
+  }
+  if (key === 'first_person_fov') {
+    if (val === 'default') return { text: 'Auto (Game)', isDefault: true, index: 90, min: 70, max: 120, pct: 40 }
+    const parsed = Number.parseInt(val, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(120, Math.max(70, parsed)) : 90
+    return { text: `${clamped}°`, isDefault: false, index: clamped, min: 70, max: 120, pct: ((clamped - 70) / 50) * 100 }
+  }
+  if (key === 'yellow_filter' || key === 'nr_intensity' || key === 'nr_structure' || key === 'nr_tone' || key === 'nr_color_tone') {
+    const defPct = key === 'nr_tone' ? 0 : 100
+    if (val === 'default') {
+      return { text: `Auto (${defPct}%)`, isDefault: true, index: Math.round(defPct / 5), min: 0, max: 20, pct: defPct }
+    }
+    const parsed = Number.parseInt(val, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : defPct
+    return { text: `${clamped}%`, isDefault: false, index: Math.round(clamped / 5), min: 0, max: 20, pct: clamped }
+  }
+  if (key === 'neural_rendering_scale') {
+    // As the game reads it: 75% or 0.75, and its default for anything but 25% to 100% in steps of 5%.
+    const parsed = val.endsWith('%') ? Number.parseFloat(val) : Math.round(Number.parseFloat(val) * 100)
+    const percent = parsed >= 25 && parsed <= 100 && parsed % 5 === 0 ? parsed : 70
+    const name = { 50: 'Performance', 60: 'Balanced', 70: 'Quality' }[percent]
+    return { text: name ? `${percent}% ${t(name)}` : `${percent}%`, isDefault: percent === 70, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
+  }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
   }
@@ -1345,15 +1475,68 @@ function formatSliderReadout(
   }
 }
 
-function renderResolutionSelectHtml(id: string): string {
-  const current = config.launch.resolution
+function isPresetResolution(value: string): boolean {
+  return value === 'default' || resolutionChoices().includes(value)
+}
+
+function currentCustomResInputs(current: string): [string, string] {
+  const match = /^(\d+)x(\d+)$/.exec(current)
+  const baseW = match ? match[1] : String(hardware?.displayWidth ?? 1920)
+  const baseH = match ? match[2] : String(hardware?.displayHeight ?? 1080)
+  return [customResDraftW ?? baseW, customResDraftH ?? baseH]
+}
+
+function renderCustomResolutionControlsHtml(current: string, disabled = false): string {
+  const isCustomSaved = !isPresetResolution(current)
+  if (!customResOpen && !isCustomSaved) return ''
+  const [wVal, hVal] = currentCustomResInputs(current)
+  const dis = disabled ? ' disabled' : ''
   return `
-    <div class="select-wrap">
-      <select id="${id}" class="select-native" data-option="resolution">
-        <option value="default"${current === 'default' ? ' selected' : ''}>Auto (Desktop)</option>
-        ${resolutionOptionsHtml(resolutionChoices(), current)}
-      </select>
-      <span class="select-chevron">${icons.chevron}</span>
+    <div class="custom-res-inline">
+      <input type="text" inputmode="numeric" class="input custom-res-input" data-custom-res="w"
+        value="${esc(wVal)}" placeholder="Width" aria-label="Custom resolution width"
+        autocomplete="off" spellcheck="false"${dis}>
+      <span class="custom-res-sep" aria-hidden="true">×</span>
+      <input type="text" inputmode="numeric" class="input custom-res-input" data-custom-res="h"
+        value="${esc(hVal)}" placeholder="Height" aria-label="Custom resolution height"
+        autocomplete="off" spellcheck="false"${dis}>
+      <button type="button" class="btn sm primary" data-action="apply-custom-res"${dis}>Apply</button>
+      <span class="custom-res-hint">Even numbers, ${CUSTOM_RES_BOUNDS.minWidth}–${CUSTOM_RES_BOUNDS.maxWidth} × ${CUSTOM_RES_BOUNDS.minHeight}–${CUSTOM_RES_BOUNDS.maxHeight}</span>
+      ${customResError ? `<span class="pad-chord-warning custom-res-error" role="alert">${esc(customResError)}</span>` : ''}
+    </div>`
+}
+
+function applyCustomResolution(): void {
+  const [wVal, hVal] = currentCustomResInputs(config.launch.resolution)
+  const parsed = parseCustomResolution(wVal, hVal)
+  if ('error' in parsed) {
+    customResError = parsed.error
+    refreshSettingsViewPreservingFocus()
+    return
+  }
+  customResError = ''
+  customResDraftW = null
+  customResDraftH = null
+  customResOpen = !isPresetResolution(parsed.value)
+  setLaunchOptionValue('resolution', parsed.value)
+}
+
+function renderResolutionSelectHtml(id: string, disabled = false): string {
+  const current = config.launch.resolution
+  const isCustomSaved = !isPresetResolution(current)
+  const showCustom = customResOpen || isCustomSaved
+  const customLabel = isCustomSaved ? t('Custom ({0})…', formatChoiceLabel(current)) : 'Custom…'
+  return `
+    <div class="resolution-control-stack">
+      <div class="select-wrap">
+        <select id="${id}" class="select-native" data-option="resolution"${disabled ? ' disabled' : ''}>
+          <option value="default"${current === 'default' && !customResOpen ? ' selected' : ''}>Auto (Desktop)</option>
+          ${resolutionOptionsHtml(resolutionChoices(), showCustom ? '' : current)}
+          <option value="custom"${showCustom ? ' selected' : ''}${isCustomSaved ? ' data-no-i18n' : ''}>${esc(customLabel)}</option>
+        </select>
+        <span class="select-chevron">${icons.chevron}</span>
+      </div>
+      ${renderCustomResolutionControlsHtml(current, disabled)}
     </div>`
 }
 
@@ -1448,14 +1631,88 @@ function updateHeroLiveReadout(): void {
     ].join(' · ')
   }
   const sinceEl = el('telemetry-since')
+  const sessionEl = el('telemetry-session')
+  const totalEl = el('telemetry-total-playtime')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
+  const showPlaytime = isPlaytimeVisible()
+  const live = livePlaytime(playtime)
   if (sinceEl) sinceEl.textContent = telemetry.startedAt ? clockTime(telemetry.startedAt) : '—'
+  const sessionStat = sessionEl?.closest<HTMLElement>('.live-stat')
+  if (sessionStat) sessionStat.hidden = !showPlaytime
+  if (sessionEl) {
+    sessionEl.textContent = showPlaytime && live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  }
+  const totalStat = totalEl?.closest<HTMLElement>('.live-stat')
+  if (totalStat) totalStat.hidden = !showPlaytime
+  if (totalEl) totalEl.textContent = showPlaytime ? formatPlaytime(live.totalSeconds) : '—'
   if (fpsEl) {
     fpsEl.innerHTML = telemetry.fps != null ? `${telemetry.fps.toFixed(1)}<small>fps</small>` : '—'
   }
   if (msEl) {
     msEl.innerHTML = telemetry.frameMs != null ? `${telemetry.frameMs.toFixed(1)}<small>ms</small>` : '—'
+  }
+}
+
+function isPlaytimeVisible(): boolean {
+  return config?.showPlaytime !== false
+}
+
+function playtimeTooltip(data: Playtime, sessionSeconds: number | null): string {
+  const parts: string[] = []
+  if (data.sessions > 0) {
+    parts.push(`${data.sessions} ${data.sessions === 1 ? 'session' : 'sessions'}`)
+  }
+  if (sessionSeconds != null) {
+    parts.push(`Current session: ${formatSessionElapsed(sessionSeconds)}`)
+  } else if (data.lastSessionSeconds > 0) {
+    parts.push(`Last session: ${formatPlaytime(data.lastSessionSeconds)}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Tracks time spent in-game (excludes shader prep and benchmarks)'
+}
+
+function updatePlaytimeUi(): void {
+  const showPlaytime = isPlaytimeVisible()
+  const live = livePlaytime(playtime)
+  const hero = el('hero-playtime')
+  if (hero) {
+    hero.hidden = !showPlaytime
+    const val = el('hero-playtime-val')
+    const liveWrap = el('hero-playtime-live-wrap')
+    const liveVal = el('hero-playtime-live')
+    if (showPlaytime) {
+      if (val) val.textContent = formatPlaytime(live.totalSeconds)
+      if (liveWrap && liveVal) {
+        const running = live.sessionSeconds != null
+        liveWrap.hidden = !running
+        liveVal.textContent = running ? formatSessionElapsed(live.sessionSeconds!) : '00:00'
+      }
+      hero.title = playtimeTooltip(playtime, live.sessionSeconds)
+    } else {
+      if (liveWrap) liveWrap.hidden = true
+      if (liveVal) liveVal.textContent = '00:00'
+      hero.removeAttribute('title')
+    }
+  }
+  const sessionEl = el('telemetry-session')
+  const sessionStat = sessionEl?.closest<HTMLElement>('.live-stat')
+  if (sessionStat) sessionStat.hidden = !showPlaytime
+  if (sessionEl) {
+    sessionEl.textContent = showPlaytime && live.sessionSeconds != null ? formatSessionElapsed(live.sessionSeconds) : '—'
+  }
+  const totalEl = el('telemetry-total-playtime')
+  const totalStat = totalEl?.closest<HTMLElement>('.live-stat')
+  if (totalStat) totalStat.hidden = !showPlaytime
+  if (totalEl) totalEl.textContent = showPlaytime ? formatPlaytime(live.totalSeconds) : '—'
+}
+
+function syncPlaytimeTicker(): void {
+  const active = playtime.sessionStartedAtMs != null && isPlaytimeVisible()
+  if (active && playtimeTimer === undefined) {
+    playtimeTimer = window.setInterval(updatePlaytimeUi, 1000)
+  } else if (!active && playtimeTimer !== undefined) {
+    window.clearInterval(playtimeTimer)
+    playtimeTimer = undefined
   }
 }
 
@@ -1620,6 +1877,37 @@ function renderMfgUpdateButton(): string {
 
 function renderMfgBannerOnPlay(): string {
   if (!isNvidiaGpu()) return ''
+  if (config.launch.optiscalerXefg) {
+    const opti = optiscalerXefgStackState()
+    if (!opti.checked) return ''
+    const ready = opti.optiscalerReady && opti.pluginReady && opti.xessReady
+    const mult = config.launch.optiscalerXefgMultiplier || 2
+    return `
+      <div class="mfg-inline-bar${ready ? '' : ' is-missing'}">
+        <div class="mfg-inline-info">
+          <span class="dot ${ready ? 'ok' : 'warn'}"></span>
+          <span>
+            <strong>OptiScaler + dlssg-to-xefg (${mult}×)</strong>
+            <span class="mfg-inline-sub">${
+              ready
+                ? 'Active · MFG-Unlocker disabled to avoid conflicts'
+                : 'Install OptiScaler, dlssg-to-xefg, and Intel XeSS runtimes to activate.'
+            }</span>
+          </span>
+        </div>
+        <div class="mfg-inline-actions">
+          ${
+            ready
+              ? ''
+              : `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
+          }
+          <label class="switch" title="Toggle OptiScaler + dlssg-to-xefg MFG">
+            <input type="checkbox" data-option="optiscalerXefg" checked>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>`
+  }
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
@@ -1744,7 +2032,7 @@ function renderQuickGraphicsInner(): string {
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
-        ]) + renderPs5ProPill(),
+        ]) + renderPs5ProPills(),
       )}
       ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
@@ -1836,7 +2124,7 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
-      <button type="button" class="v-play-strip" data-tab="Mods"><span>${icons.mods}<strong>Mod Manager</strong></span><span id="play-mod-state">${esc(modsPage.summary())}</span><span>Manage ${icons.chevron}</span></button>
+      <button type="button" class="v-play-strip" data-tab="Mods"><span>${icons.mods}<strong>Mod Manager</strong></span><span id="play-mod-state">${esc(modsPage.summary())}</span><span class="v-play-strip-action"><span>Manage</span>${icons.arrowRight}</span></button>
       <section class="live-panel" id="hero-telemetry" aria-label="Live game stats" hidden>
         <div class="live-stat">
           <span class="live-stat-label">Frame rate</span>
@@ -1849,6 +2137,14 @@ function renderPlay(): string {
         <div class="live-stat">
           <span class="live-stat-label">Playing since</span>
           <span class="live-stat-val" id="telemetry-since">—</span>
+        </div>
+        <div class="live-stat"${isPlaytimeVisible() ? '' : ' hidden'}>
+          <span class="live-stat-label">Session</span>
+          <span class="live-stat-val" id="telemetry-session" data-no-i18n>—</span>
+        </div>
+        <div class="live-stat"${isPlaytimeVisible() ? '' : ' hidden'}>
+          <span class="live-stat-label">Total played</span>
+          <span class="live-stat-val" id="telemetry-total-playtime" data-no-i18n>—</span>
         </div>
         <div class="live-runtime" id="telemetry-runtime" hidden></div>
       </section>
@@ -1970,7 +2266,7 @@ function renderTitleSettingRow(def: Definition): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
-  } else if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'audio_volume')) {
+  } else if (!isRes && SLIDER_KEYS.has(def.key)) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -1994,23 +2290,24 @@ function renderTitleSettingRow(def: Definition): string {
       ],
       dim.disabled,
     )
+  } else if (isRes) {
+    cellClass += ' wide'
+    controlHtml = renderResolutionSelectHtml(id, dim.disabled)
   } else {
     cellClass += ' wide'
-    const defaultLabel = isRes
-      ? 'Auto (Desktop)'
-      : def.defaultDetail
-        ? `Auto (${formatChoiceLabel(def.defaultDetail)})`
-        : 'Auto'
+    const defaultLabel = def.defaultDetail
+      ? `Auto (${formatChoiceLabel(def.defaultDetail)})`
+      : 'Auto'
     const opts: [string, string][] = [
       ['default', defaultLabel],
       ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
     ]
-    const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
+    const attr = `data-setting="${esc(def.key)}"`
     const option = ([v, l]: [string, string]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" ${attr}${dim.disabled ? ' disabled' : ''}>
-          ${isRes ? option(opts[0]) + resolutionOptionsHtml(def.choices, current) : opts.map(option).join('')}
+          ${opts.map(option).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -2021,6 +2318,7 @@ function renderTitleSettingRow(def: Definition): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(def.label)}</label>
+          ${nativeBadgeKeys.has(def.key) ? '<span class="native-badge">Native</span>' : ''}
           ${def.key === 'path_tracing' ? '<span class="exp-badge">Experimental Path Tracing</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
@@ -2050,7 +2348,9 @@ function nativeMfgNote(): string {
 function cpuProfileNotes(): string {
   const id = config.launch.cpuProfile
   let detail: string
-  if (id === 'custom') {
+  if (config.launch.engine === 'native' && config.launch.waterSparkles) {
+    detail = 'The water sparkle workaround keeps async compute off for this profile.'
+  } else if (id === 'custom') {
     detail = 'Uses your manual Subrender Workers and Async Compute settings.'
   } else if (id === 'auto') {
     detail = hardware
@@ -2067,7 +2367,8 @@ function cpuProfileNotes(): string {
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
-  const val = config.launch[field.key]
+  const waterOverride = field.key === 'asyncCompute' && config.launch.engine === 'native' && config.launch.waterSparkles
+  const val = waterOverride ? false : config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
@@ -2080,7 +2381,20 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
     if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
+      const fg = settingValue('frame_generation')
+      const xemfgOnly = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled && (fg === 'default' || fg === 'off')
+      if (xemfgOnly) {
+        if (stack.mfgReady && !stack.mfgCurrent) {
+          desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
+          extraAction = renderMfgUpdateButton()
+        } else if (stack.mfgReady) {
+          desc = 'MFG-Unlocker v1.8.2 verified — ready for XeMFG standalone.'
+        } else {
+          const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+          desc = 'Requires the MFG-Unlocker runtime for XeMFG standalone.'
+          extraAction = `<button type="button" class="btn sm primary" data-runtime="mfg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install MFG-Unlocker</span></button>`
+        }
+      } else if (stack.streamlineReady && stack.mfgReady && !stack.mfgCurrent) {
         desc = 'Another MFG-Unlocker version is installed. Update installs v1.8.2.'
         extraAction = renderMfgUpdateButton()
       } else if (stack.streamlineReady && stack.mfgReady) {
@@ -2088,6 +2402,21 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       } else {
         desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
         extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
+      }
+    }
+  }
+
+  if (field.key === 'optiscalerXefg' && !dim.disabled) {
+    const opti = optiscalerXefgStackState()
+    if (opti.checked) {
+      if (opti.optiscalerReady && opti.pluginReady && opti.xessReady) {
+        desc = config.launch.optiscalerXefg
+          ? `OptiScaler v10, dlssg-to-xefg, and Intel XeSS verified — ${config.launch.optiscalerXefgMultiplier}× ready (MFG-Unlocker disabled).`
+          : 'OptiScaler v10, dlssg-to-xefg, and Intel XeSS verified — ready to enable (2×–6×).'
+      } else {
+        const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+        desc = 'Requires OptiScaler v10, dlssg-to-xefg, and Intel XeSS runtimes (reuses existing XeSS download).'
+        extraAction = `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install OptiScaler XeFG</span></button>`
       }
     }
   }
@@ -2132,7 +2461,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       field.choices.map(([v, l]) => ({ value: v, label: l })),
       dim.disabled,
     )
-    if (field.key === 'console') controlHtml = `<div class="console-pair">${controlHtml}${renderPs5ProPill()}</div>`
+    if (field.key === 'console') controlHtml = `<div class="console-pair">${controlHtml}${renderPs5ProPills()}</div>`
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
     controlHtml = `
@@ -2175,7 +2504,8 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
-          ${field.key === 'cpuProfile' ? '<span class="exp-badge">Experimental</span>' : ''}
+          ${nativeBadgeKeys.has(field.key) ? '<span class="native-badge">Native</span>' : ''}
+          ${['cpuProfile', 'rdna2ShadowFix', 'fsrFgMotion', 'waterSparkles'].includes(field.key) ? '<span class="exp-badge">Experimental</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
@@ -2252,13 +2582,18 @@ function presetActive(presetValues: Values | null): boolean {
     (['beer_rr', 'path_tracing', 'standalone_rtao', 'sharper_textures'].includes(key) && value === 'off' && (values[key] ?? 'default') === 'default'))
 }
 
-function renderPs5ProPill(): string {
+function renderPs5ProPills(): string {
   const disabled = presetDisabled() ? ' disabled' : ''
-  const active = presetActive(ps5PresetValues)
   const undo = hasSettingsBackup
     ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
     : ''
-  return `<span class="ps5-sep" aria-hidden="true"></span><button type="button" class="ps5-pill" data-action="apply-ps5-pro-preset" aria-pressed="${active}" title="Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">PS5 Pro</span></button>${undo}`
+  const pill = (action: string, name: string, presetValues: Values | null, title: string, extraClass = '') =>
+    `<button type="button" class="ps5-pill${extraClass ? ` ${extraClass}` : ''}" data-action="${action}" aria-pressed="${presetActive(presetValues)}" title="${title}"${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">${name}</span></button>`
+  return `<span class="ps5-sep" aria-hidden="true"></span>${
+    pill('apply-ps5-pro-preset', 'PS5 Pro', ps5PresetValues, 'Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.')
+  }${
+    pill('apply-ps5-pro-rt-preset', 'PS5 Pro RT', ps5RtPresetValues, 'The PS5 Pro preset with ray-traced sun and local shadows, matching the picture of a real PS5 Pro. Costs more FPS. Your current settings are saved first.', 'ps5-pill-gold')
+  }${undo}`
 }
 
 function renderShareSettings(): string {
@@ -2299,6 +2634,27 @@ function renderUpscalingCallout(): string {
       </div>`
   }
 
+  if (config.launch.optiscalerXefg) {
+    const opti = optiscalerXefgStackState()
+    const needsInstall = opti.checked && opti.missingIds.length > 0
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.spark}</span>
+          <p class="callout-text">
+            <strong>OptiScaler + dlssg-to-xefg MFG (${config.launch.optiscalerXefgMultiplier}×):</strong> Replaces DLSS Frame Generation with Intel XeSS Multi-Frame Generation (2×–6×) on RTX 20/30. <strong>MFG-Unlocker</strong> stays disabled while this mode is active.
+          </p>
+        </div>
+        <div class="callout-actions">
+          ${
+            needsInstall
+              ? `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg">${icons.download}<span>Install OptiScaler XeFG</span></button>`
+              : ''
+          }
+        </div>
+      </div>`
+  }
+
   const needsInstall = stack.checked && (!stack.streamlineReady || !stack.mfgReady)
   return `
     <div class="callout" role="note">
@@ -2325,7 +2681,8 @@ function renderDlssRuntimeCallouts(): string {
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
-  const xemfg = config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
+  const optiActive = config.launch.optiscalerXefg && !getFieldDimState('optiscalerXefg').disabled
+  const xemfg = !optiActive && config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
   const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
   const nr = isNeuralRenderingOn(settingValue('neural_rendering'))
   const gpu = hardware?.gpu ?? ''
@@ -2333,7 +2690,9 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
     { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
     { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
-    { enabled: wantsXess || xemfg, id: 'xess', label: 'Intel XeSS 3.0.2' },
+    { enabled: optiActive, id: 'optiscaler', label: 'OptiScaler v10' },
+    { enabled: optiActive, id: 'dlssg-to-xefg', label: 'dlssg-to-xefg' },
+    { enabled: wantsXess || xemfg || optiActive, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: xemfg, id: 'mfg', label: 'MFG-Unlocker 1.8.2' },
     { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator', extras: xessEngine },
@@ -2560,9 +2919,77 @@ function commitCapturedKey(token: string): void {
   void persistBindings('Keybind saved')
 }
 
+function renderDisplaySelectorRow(): string {
+  const current = config.launch.display || 'default'
+  const modified = isLaunchModified('display')
+  const monitors = (hardware?.monitors ?? []).filter(m => m.index >= 1 && m.index <= 16)
+  const options: [string, string, boolean][] = [
+    ['default', 'Default (Primary)', false],
+    ...monitors.map(
+      m =>
+        [
+          String(m.index),
+          m.primary
+            ? t('Monitor {0}: {1} ({2}×{3}) · Primary', m.index, m.name, m.width, m.height)
+            : t('Monitor {0}: {1} ({2}×{3})', m.index, m.name, m.width, m.height),
+          true,
+        ] as [string, string, boolean],
+    ),
+  ]
+  const missingSavedMonitor = current !== 'default' && !options.some(([v]) => v === current)
+  const disconnected = hardware != null && missingSavedMonitor
+  if (missingSavedMonitor) {
+    options.push([
+      current,
+      disconnected ? t('Monitor {0} (disconnected)', current) : t('Monitor {0}', current),
+      true,
+    ])
+  }
+  const disconnectedNotice = disconnected
+    ? monitors.length > 0
+      ? t(
+          'Monitor {0} is not currently connected ({1} detected). TEQUILA will fall back to your primary display until it reconnects or you choose another monitor.',
+          current,
+          monitors.length,
+        )
+      : t(
+          'Monitor {0} is not currently connected. TEQUILA will fall back to your primary display until it reconnects or you choose another monitor.',
+          current,
+        )
+    : ''
+  return `
+    <div class="setting-row ${modified ? 'is-modified' : ''}" data-row-key="display">
+      <div class="setting-info">
+        <div class="setting-label-row">
+          <label class="setting-label" for="option-display">Display / Monitor</label>
+          <span class="native-badge">Native</span>
+          <span class="mod-dot" title="Modified from default"></span>
+        </div>
+        <p class="setting-desc">Selects which monitor the game launches on in Native mode (sets <code>LARP_DISPLAY</code>). Default uses your primary display.</p>
+        ${disconnectedNotice ? `<p class="pad-chord-warning" role="status" data-no-i18n>${esc(disconnectedNotice)}</p>` : ''}
+      </div>
+      <div class="setting-control-cell wide">
+        <button type="button" class="btn sm icon-only ghost revert-btn"
+          data-revert-kind="option" data-revert-key="display"
+          title="Reset Display / Monitor" aria-label="Reset Display / Monitor">${icons.revert}</button>
+        <div class="select-wrap">
+          <select id="option-display" class="select-native" data-option="display">
+            ${options
+              .map(
+                ([v, l, translated]) =>
+                  `<option value="${esc(v)}"${v === current ? ' selected' : ''}${translated ? ' data-no-i18n' : ''}>${esc(l)}</option>`,
+              )
+              .join('')}
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>
+      </div>
+    </div>`
+}
+
 function getDiscordConfig(): DiscordRpcConfig {
   if (!config.discord) {
-    config.discord = { enabled: false, clientId: '', showActivity: true }
+    config.discord = { enabled: false, clientId: '', showActivity: true, showPlaytime: false }
   }
   return config.discord
 }
@@ -2621,12 +3048,26 @@ function renderDiscordRpcSection(): string {
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
+                <span class="setting-label">Show total hours played</span>
+              </div>
+              <p class="setting-desc">Appends your cumulative playtime to your Discord Rich Presence tooltip (shown once you have at least 1 minute played).</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="dc-show-playtime" type="checkbox" data-discord="showPlaytime"${dc.showPlaytime ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
                 <span class="setting-label">Discord Application ID (optional override)</span>
               </div>
               <p class="setting-desc">Automatically fetched from the server config (<code>discord-rpc.json</code>) or build-time default. Leave blank unless you want to use your own Discord Developer app.</p>
             </div>
-            <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center;">
-              <input id="dc-client-id" class="input" type="text" data-discord="clientId" value="${esc(dc.clientId)}" placeholder="Server default" spellcheck="false" style="width:200px;">
+            <div class="setting-control-cell">
+              <input id="dc-client-id" class="input" type="text" data-discord="clientId" value="${esc(dc.clientId)}" placeholder="Server default" spellcheck="false">
               <button type="button" class="btn sm" data-action="open-link" data-link="discord-dev">Portal</button>
             </div>
           </div>
@@ -2694,7 +3135,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Language</span>
             </div>
-            <p class="setting-desc">Language of the launcher. The game keeps its own language setting.</p>
+            <p class="setting-desc">Language of the launcher and of the native version's F10 menu, unless you pick another one in F10. The game keeps its own language setting.</p>
           </div>
           <div class="setting-control-cell">${renderLanguageControl()}</div>
         </div>
@@ -2730,6 +3171,103 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
+/** The game's menu may have changed the combination. In the save queue, so no older save comes after it. */
+function syncPadMenu(): Promise<void> {
+  configQueue = configQueue.then(async () => {
+    const chosen = await invoke<[boolean, string] | null>('sync_pad_menu')
+    if (!chosen) return
+    ;[config.launch.padMenu, config.launch.padMenuChord] = chosen
+    if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+  }).catch(error => setNotice(error, true))
+  return configQueue
+}
+
+/** The same for Steady Indirect Light, which the game's menu has too. */
+function syncSteadyLight(): Promise<void> {
+  configQueue = configQueue.then(async () => {
+    const chosen = await invoke<boolean | null>('sync_steady_light')
+    if (chosen === null) return
+    config.launch.steadyLight = chosen
+    if (tab === 'Settings') refreshSettingsViewPreservingFocus()
+  }).catch(error => setNotice(error, true))
+  return configQueue
+}
+
+/** A capture of the menu's combination from a controller is under way. */
+let padCapturing = false
+let padCaptureFailed = false
+
+function setPadChord(chord: string, enable = false): void {
+  if (enable) config.launch.padMenu = true
+  config.launch.padMenuChord = chord
+  void saveConfig(`Controller button combination: ${chord || 'None'}`).catch(() => undefined)
+  refreshSettingsViewPreservingFocus()
+}
+
+function stopPadCapture(): void {
+  padCapturing = false
+  if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+}
+
+function startPadCapture(): void {
+  padCapturing = true
+  padCaptureFailed = false
+  const capture = createChordCapture()
+  const until = performance.now() + 15_000
+  const read = (): void => {
+    if (!padCapturing) return
+    // Leaving the page ends it.
+    if (tab !== 'Settings' || settingsTab !== 'keybinds') return stopPadCapture()
+    const chord = capture(heldButtons(navigator.getGamepads()))
+    if (chord) {
+      padCapturing = false
+      return setPadChord(chord)
+    }
+    if (performance.now() > until) {
+      padCaptureFailed = true
+      return stopPadCapture()
+    }
+    requestAnimationFrame(read)
+  }
+  refreshSettingsViewPreservingFocus()
+  requestAnimationFrame(read)
+}
+
+function renderPadChordRow(): string {
+  const dim = getFieldDimState('padMenu')
+  const off = dim.disabled ? ' disabled' : ''
+  const chord = parseChord(config.launch.padMenuChord)
+  const problem = config.launch.padMenu && !dim.disabled ? chordProblem(config.launch.padMenuChord) : null
+  const chips = PAD_BUTTONS.map(
+    name => `<button type="button" id="pad-chip-${name}" class="btn sm pad-chip" data-pad-button="${name}" data-no-i18n aria-pressed="${chord.includes(name)}"${off}>${name}</button>`,
+  ).join('')
+  const actions = padCapturing
+    ? `<span role="status">Press the buttons on your controller together, then let go.</span>
+       <button type="button" class="btn sm" id="pad-capture" data-pad-capture="stop">Cancel</button>`
+    : `<button type="button" class="btn sm" id="pad-select-start" data-pad-select-start="1"${off}>Select + Start (View + Menu)</button>
+       <button type="button" class="btn sm" id="pad-capture" data-pad-capture="start"${off}>Capture from controller</button>
+       <button type="button" class="btn sm ghost" id="pad-clear" data-pad-clear="1"${off || (chord.length ? '' : ' disabled')}>Clear</button>`
+  const warning =
+    problem === 'empty'
+      ? 'Pick at least one button. Until then the controller does not open the menu.'
+      : problem === 'single'
+        ? 'A single button clashes with gameplay. Pick two or more.'
+        : ''
+  return `
+    <div class="setting-row pad-chord-row${dim.disabled ? ' is-dimmed' : ''}" data-row-key="padMenuChord">
+      <div class="setting-info">
+        <div class="setting-label-row"><span class="setting-label">Controller button combination</span></div>
+        <p class="setting-desc">${esc(dim.offHint ?? 'Click buttons to add or remove them, or capture them from a controller. The first button you press can still reach the game.')}</p>
+        ${warning ? `<p class="pad-chord-warning" role="alert">${warning}</p>` : ''}
+        ${padCaptureFailed ? '<p class="pad-chord-warning" role="alert">No buttons were captured. Click them here instead.</p>' : ''}
+      </div>
+      <div class="pad-chord-editor">
+        <div class="pad-chips">${chips}</div>
+        <div class="pad-chord-actions">${actions}</div>
+      </div>
+    </div>`
+}
+
 function renderKeybindsTab(): string {
   // These launch options are independent of bindings.ini, even if reading the file fails.
   const launchControls = `
@@ -2740,7 +3278,7 @@ function renderKeybindsTab(): string {
 
     <div class="adv-section">
       <h3 class="adv-section-title">Controllers</h3>
-      <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+      <div class="flat-rows">${renderFieldByKey('padMenu')}${renderPadChordRow()}${dualsenseFields.map(renderFieldByKey).join('')}</div>
     </div>`
 
   if (bindingsLoading && !bindingsState) {
@@ -3022,6 +3560,112 @@ const CREDITS: [string, string][] = [
   ['FPS caps, shader progress, launcher', 'CubanLegend · Katkat95'],
 ]
 
+function renderVersionRollbackSection(): string {
+  const busy = isBusyProcess() || runtimeBusy || updateInstalling
+  const selected = releasesList?.find(r => r.tag === selectedReleaseTag) ?? releasesList?.[0]
+  const canSwitch = Boolean(selected && !selected.isCurrent && !busy && !releasesLoading)
+  const formatReleaseLabel = (r: ReleaseEntry): string => {
+    const date = r.publishedAt ? r.publishedAt.slice(0, 10) : ''
+    const bits = [
+      `v${r.version}`,
+      r.isCurrent ? t('(Installed)') : '',
+      r.prerelease ? t('Pre-release') : '',
+      date,
+    ].filter(Boolean)
+    return bits.join(' · ')
+  }
+
+  let bodyControls = `
+    <button type="button" class="btn sm" data-action="load-releases"${releasesLoading || updateInstalling ? ' disabled' : ''}>
+      ${icons.refresh}<span>${releasesLoading ? 'Loading…' : 'Load versions'}</span>
+    </button>`
+
+  if (releasesList) {
+    if (releasesList.length === 0) {
+      bodyControls = `
+        <span class="setting-desc rollback-empty">No verifiable releases found.</span>
+        <button type="button" class="btn sm" data-action="load-releases"${releasesLoading || updateInstalling ? ' disabled' : ''}>
+          ${icons.refresh}<span>Reload</span>
+        </button>`
+    } else {
+      bodyControls = `
+        <div class="rollback-controls">
+          <div class="select-wrap rollback-select-wrap">
+            <select id="rollback-release-select" class="select-native" data-rollback-select${busy ? ' disabled' : ''}>
+              ${releasesList
+                .map(
+                  r =>
+                    `<option value="${esc(r.tag)}"${selected?.tag === r.tag ? ' selected' : ''}>${esc(formatReleaseLabel(r))}</option>`,
+                )
+                .join('')}
+            </select>
+            <span class="select-chevron">${icons.chevron}</span>
+          </div>
+          <button type="button" class="btn sm primary" data-action="switch-release"${canSwitch ? '' : ' disabled'}>
+            ${icons.download}<span>Switch Version</span>
+          </button>
+          <button type="button" class="btn sm ghost" data-action="load-releases"${releasesLoading || updateInstalling ? ' disabled' : ''} title="Refresh version list">
+            ${icons.refresh}<span>Refresh</span>
+          </button>
+        </div>`
+    }
+  }
+
+  return `
+      <div class="adv-section" id="version-rollback-section">
+        <h3 class="adv-section-title">Switch / Rollback Version</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Install another TEQUILA release</span>
+              </div>
+              <p class="setting-desc">Switch to an earlier or newer verified release from GitHub. Downloads are verified with SHA-256 and keep your saves, settings, and mods intact.</p>
+              ${releasesError ? `<p class="pad-chord-warning" role="alert">${esc(releasesError)}</p>` : ''}
+            </div>
+            <div class="setting-control-cell wide">
+              ${bodyControls}
+            </div>
+          </div>
+        </div>
+      </div>`
+}
+
+function askBeforeVersionSwitch(entry: ReleaseEntry): Promise<boolean> {
+  const dialog = document.createElement('dialog')
+  dialog.className = 'ask-dialog'
+  dialog.tabIndex = -1
+  dialog.setAttribute('aria-labelledby', 'rollback-title')
+  dialog.setAttribute('aria-describedby', 'rollback-body')
+  dialog.innerHTML = `
+    <h2 id="rollback-title" data-no-i18n>${esc(t('Switch to TEQUILA v{0}?', entry.version))}</h2>
+    <p id="rollback-body" data-no-i18n>${esc(
+      t(
+        'TEQUILA will download and SHA-256 verify {0} ({1}), replace the launcher and core files, and restart automatically. Your saves, settings, and mods will stay intact.',
+        entry.tag,
+        entry.source,
+      ),
+    )}</p>
+    <div class="ask-buttons">
+      <button type="button" class="btn ghost" data-answer="cancel">Cancel</button>
+      <button type="button" class="btn primary" data-answer="confirm">Switch &amp; Restart</button>
+    </div>`
+  document.body.append(dialog)
+  return new Promise(resolve => {
+    dialog.addEventListener('click', event => {
+      const button = (event.target as Element).closest<HTMLElement>('[data-answer]')
+      if (button) dialog.close(button.dataset.answer)
+    })
+    dialog.addEventListener('keydown', event => event.stopPropagation())
+    dialog.addEventListener('close', () => {
+      dialog.remove()
+      resolve(dialog.returnValue === 'confirm')
+    })
+    dialog.showModal()
+    dialog.focus()
+  })
+}
+
 function renderAbout(): string {
   const credits = CREDITS.map(
     ([part, names]) => `<p class="about-credit"><strong>${part}</strong> · <span data-no-i18n>${esc(names)}</span></p>`,
@@ -3051,6 +3695,7 @@ function drawSettingsTabContent(): void {
   if (resetBtn) {
     resetBtn.hidden = settingsTab === 'game' || settingsTab === 'debug'
   }
+  updateResetButtons()
 
   if (settingsTab === 'keybinds' && !bindingsState && !bindingsLoading && !bindingsError) {
     void refreshBindings()
@@ -3059,31 +3704,106 @@ function drawSettingsTabContent(): void {
   settingsSearch.stale()
   host.innerHTML = settingsTabHtml(settingsTab, search)
   lightFoundSetting()
-  if (settingsTab === 'game') updateChrome()
+  if (settingsTab === 'game' || settingsTab === 'interface') updateChrome()
   if (settingsTab === 'debug') debugTab.drawn()
+}
+
+/** Water sparkles on AMD cannot be told from here, and the workaround costs frames: AMD cards are told of it, nobody is switched. */
+function renderWaterSparkleCallout(): string {
+  if (hardware?.vendorId !== 0x1002 || config.launch.waterSparkles || getFieldDimState('waterSparkles').disabled) return ''
+  return `
+    <div class="callout" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <p class="callout-text">
+          <strong>Sparkling or flashing water on your Radeon?</strong> <span>Turn on the Water sparkle workaround. It may reduce performance, and you can turn it off again in Settings &gt; Advanced.</span>
+        </p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" data-action="water-sparkles-on">Turn on workaround</button>
+      </div>
+    </div>`
 }
 
 /** The content of one settings tab; `filter` is what the Advanced tab's own field says. */
 function settingsTabHtml(id: SettingsTab, filter = ''): string {
   if (id === 'graphics') {
     return `
+      ${renderWaterSparkleCallout()}
       ${renderShareSettings()}
-      <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
-        <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
-        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
+        <h3 class="adv-section-title">Display &amp; Window</h3>
+        <div class="flat-rows">${graphicsTabFields
+          .map(key => (key === 'display_mode' ? renderFieldByKey(key) + renderDisplaySelectorRow() : renderFieldByKey(key)))
+          .join('')}</div>
+      </div>`
+  }
+
+  if (id === 'hdrfx') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">HDR &amp; Color</h3>
+        <div class="flat-rows">${hdrColorFields.map(renderFieldByKey).join('')}</div>
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">World &amp; Performance</h3>
-        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
+        <h3 class="adv-section-title">Effects &amp; Weather</h3>
+        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>`
+  }
+
+  if (id === 'world') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">World Detail &amp; Textures</h3>
+        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Camera</h3>
+        <div class="flat-rows">${cameraFields.map(renderFieldByKey).join('')}</div>
+      </div>`
+  }
+
+  if (id === 'interface') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">F10 Menu, F9 Overlay &amp; HUD</h3>
+        <div class="flat-rows">${interfaceOverlayFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      ${renderAppearanceSection()}`
   }
 
   if (id === 'upscaling') {
     return `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
+      <div class="adv-section">
+        <h3 class="adv-section-title">Upscaler</h3>
+        <div class="flat-rows">${upscalingCoreFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Frame Generation &amp; Latency</h3>
+        <div class="flat-rows">${frameGenFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Neural Rendering (DLSS 5)</h3>
+        <div class="flat-rows">${neuralRenderingFields.map(renderFieldByKey).join('')}</div>
+      </div>`
+  }
+
+  if (id === 'raytracing') {
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">Ray Tracing &amp; Path Tracing</h3>
+        <div class="flat-rows">${rayTracingCoreFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Hardware RT &amp; Diagnostics</h3>
+        <div class="flat-rows">${rayTracingHwFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Fallback Lighting (RT Off)</h3>
+        <div class="flat-rows">${rayTracingFallbackFields.map(renderFieldByKey).join('')}</div>
+      </div>`
   }
 
   if (id === 'sound') return `<div class="flat-rows">${soundTabFields.map(renderFieldByKey).join('')}</div>`
@@ -3094,11 +3814,50 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
 
   if (id === 'game') {
     return `
-      <div class="flat-rows">
-        ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+      <div class="adv-section">
+        <h3 class="adv-section-title">Startup &amp; General</h3>
+        <div class="flat-rows">
+          ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+          <div class="setting-row" data-row-key="showPlaytime">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <label class="setting-label" for="config-showPlaytime">Show time played</label>
+              </div>
+              <p class="setting-desc">Display cumulative playtime in the launcher banner and live telemetry panel. Playtime continues tracking in the background even when hidden.</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="config-showPlaytime" type="checkbox" data-config-bool="showPlaytime"${isPlaytimeVisible() ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Launch Command &amp; Environment</span>
+              </div>
+              <p class="setting-desc">Copy the exact executable, arguments, and sorted <code>LARP_*</code> environment variables TEQUILA passes on Play.</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="copy-launch-env">${icons.copy}<span>Copy Launch Env</span></button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Direct-Launch Desktop Shortcut</span>
+              </div>
+              <p class="setting-desc">Create a Desktop shortcut (<code>TEQUILA (Direct Launch).lnk</code>) that launches straight into the game with <code>--play</code>.</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="create-direct-shortcut">${icons.play}<span>Create Direct Shortcut</span></button>
+            </div>
+          </div>
+        </div>
       </div>
-      ${renderAppearanceSection()}
       ${renderDiscordRpcSection()}
+      ${renderVersionRollbackSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
         <div class="flat-rows">
@@ -3294,8 +4053,14 @@ function renderSettings(): string {
         </div>
         <div class="settings-header-right">
           <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>Auto-saved</span></span>
+          <button type="button" class="link-btn quiet" id="undo-reset-btn" data-action="undo-reset" hidden>
+            ${icons.revert}<span>Undo reset</span>
+          </button>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
             ${icons.revert}<span>Reset tab</span>
+          </button>
+          <button type="button" class="link-btn quiet" id="reset-all-btn" data-action="reset-all">
+            ${icons.revert}<span>Reset all</span>
           </button>
         </div>
       </div>
@@ -3323,6 +4088,7 @@ function syncSliderInPlace(key: string): void {
 function refreshSettingsViewPreservingFocus(): void {
   if (tab !== 'Play' && tab !== 'Settings') return
   const activeEl = document.activeElement
+  const activeCustomRes = activeEl instanceof HTMLElement ? activeEl.dataset.customRes : undefined
   const activeKey =
     activeEl instanceof HTMLElement
       ? activeEl.id || activeEl.dataset.segKey || activeEl.dataset.option || activeEl.dataset.setting
@@ -3330,7 +4096,11 @@ function refreshSettingsViewPreservingFocus(): void {
   const activeSegVal = activeEl instanceof HTMLElement ? activeEl.dataset.segValue : undefined
   if (tab === 'Play') updateQuickGraphics()
   else drawSettingsTabContent()
-  if (activeKey) {
+  if (activeCustomRes) {
+    document
+      .querySelector<HTMLElement>(`input[data-custom-res="${CSS.escape(activeCustomRes)}"]`)
+      ?.focus({ preventScroll: true })
+  } else if (activeKey) {
     const nextFocus = activeSegVal
       ? document.querySelector<HTMLElement>(
           `button[data-seg-key="${CSS.escape(activeKey)}"][data-seg-value="${CSS.escape(activeSegVal)}"]`,
@@ -4004,6 +4774,10 @@ async function refreshReady(): Promise<void> {
     updateChrome()
   }
   void refreshMfgStatus()
+  if (boot?.autoPlay && ready && !autoPlayTriggered && !isBusyProcess() && !outsideGame) {
+    autoPlayTriggered = true
+    void launchProcess('play')
+  }
 }
 
 /** Looks for MFGUnlocker.dll where a start does. The classic engine does not need it. */
@@ -4402,6 +5176,18 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
+  if (key === 'optiscalerXefg' && value === true) {
+    config.launch.useMfgUnlocker = false
+    config.launch.xemfgStandalone = false
+  }
+  if ((key === 'useMfgUnlocker' || key === 'xemfgStandalone') && value === true && config.launch.optiscalerXefg) {
+    setNotice('Disable OptiScaler + dlssg-to-xefg MFG before enabling MFG-Unlocker.', true)
+    refreshSettingsViewPreservingFocus()
+    return
+  }
+  if (key === 'xemfgStandalone' && value === true && !config.launch.useMfgUnlocker) {
+    config.launch.useMfgUnlocker = true
+  }
   // The switch counts again, and not the mode the game kept from the last time.
   if (key === 'perfOverlay' && config.paths.dataDir) {
     delete values.overlay_mode
@@ -4412,10 +5198,32 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
+  const label =
+    key === 'resolution'
+      ? 'Resolution'
+      : key === 'display'
+        ? 'Display / Monitor'
+        : key === 'engine'
+          ? 'Native PC renderer'
+          : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr =
+    key === 'subrenderWorkers' && value === 0
+      ? 'Auto'
+      : key === 'display'
+        ? value === 'default'
+          ? 'Default'
+          : `Monitor ${value}`
+        : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel
+          ? choiceLabel
+          : typeof on === 'boolean'
+            ? on
+              ? 'On'
+              : 'Off'
+            : value == null
+              ? 'Default'
+              : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
   if (key === 'engine') void refreshMfgStatus()
@@ -4427,8 +5235,28 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions | 'aspectRatio'): void {
   if (!target.reportValidity()) return
   if (key === 'aspectRatio') {
+    customResOpen = false
+    customResDraftW = null
+    customResDraftH = null
+    customResError = ''
     setLaunchOptionValue('resolution', resolutionForAspect(target.value, config.launch.resolution, resolutionChoices(), hardware))
     return
+  }
+  if (key === 'resolution') {
+    if (target.value === 'custom') {
+      customResOpen = true
+      customResError = ''
+      const [w, h] = currentCustomResInputs(config.launch.resolution)
+      customResDraftW = w
+      customResDraftH = h
+      refreshSettingsViewPreservingFocus()
+      document.querySelector<HTMLInputElement>('input[data-custom-res="w"]')?.focus()
+      return
+    }
+    customResOpen = false
+    customResDraftW = null
+    customResDraftH = null
+    customResError = ''
   }
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
@@ -4442,7 +5270,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   } else if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = field?.words ? field.words[target.checked ? 1 : 0] : target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
-  } else if (key === 'subrenderWorkers') {
+  } else if (key === 'subrenderWorkers' || key === 'optiscalerXefgMultiplier') {
     value = Number(target.value)
   } else if (target.value === '') {
     value = null
@@ -4457,22 +5285,28 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'restore_settings_backup', target?: string): Promise<void> {
-  if (presetDisabled()) return
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_rt_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
+  if (presetDisabled()) return false
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
   const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
   void flushSettingWrites()
+  let done = false
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
     values = await invoke<Values>(command, target ? { dataDir, console: target } : { dataDir })
+    done = true
     hasSettingsBackup = applying
-    setNotice(command === 'apply_console_preset'
+    // The backup is another one now, or used up.
+    launchBeforeReset = null
+    setNotice(command === 'reset_settings' ? 'All settings are at their defaults. Undo reset brings yours back.' : command === 'apply_console_preset'
       ? (target === 'series-x'
         ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
         : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
+      : command === 'apply_ps5_pro_rt_preset'
+        ? 'PS5 Pro RT Preset applied (previous settings backed up to settings-old.ini)'
       : applying
         ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
         : 'Previous settings.ini restored')
@@ -4483,17 +5317,66 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_
   if (focusId && document.activeElement === document.body) {
     el(focusId)?.focus({ preventScroll: true })
   }
+  return done
+}
+
+function updateResetButtons(): void {
+  const undo = el<HTMLButtonElement>('undo-reset-btn')
+  if (undo) {
+    undo.hidden = !launchBeforeReset
+    undo.disabled = presetDisabled()
+  }
+  const all = el<HTMLButtonElement>('reset-all-btn')
+  if (all) all.disabled = presetDisabled()
+}
+
+/** Every setting of the file, and the launch options that the tabs show, at their defaults. */
+async function resetAllSettings(): Promise<void> {
+  if (presetDisabled() || !(await askBeforeReset())) return
+  const before = structuredClone(config.launch)
+  if (!(await replaceSettings('reset_settings'))) return
+  launchBeforeReset = before
+  customResOpen = false
+  customResDraftW = null
+  customResDraftH = null
+  customResError = ''
+  for (const key of [
+    ...graphicsTabFields,
+    'display',
+    ...hdrColorFields,
+    ...postfxFields,
+    ...worldFields,
+    ...cameraFields,
+    ...interfaceOverlayFields,
+    ...upscalingTabFields,
+    ...rayTracingTabFields,
+    ...soundTabFields,
+    ...advancedResetFields(),
+  ]) resetLaunchOption(key)
+  drawSettingsTabContent()
+  await saveConfig('All settings reset').catch(() => undefined)
+}
+
+async function undoReset(): Promise<void> {
+  const before = launchBeforeReset
+  if (!before || !(await replaceSettings('restore_settings_backup'))) return
+  config.launch = before
+  drawSettingsTabContent()
+  await saveConfig('Previous settings restored').catch(() => undefined)
 }
 
 type ImportedSettings = { config: Config; values: Values; launchCount: number; settingsCount: number; tequila: string }
 
 async function loadPs5PresetValues(): Promise<void> {
-  if (ps5PresetValues) return
+  if (ps5PresetValues && ps5RtPresetValues) return
   try {
-    ps5PresetValues = await invoke<Values>('ps5_pro_preset_values')
+    ;[ps5PresetValues, ps5RtPresetValues] = await Promise.all([
+      invoke<Values>('ps5_pro_preset_values'),
+      invoke<Values>('ps5_pro_rt_preset_values'),
+    ])
     updateQuickGraphics()
   } catch {
-    ps5PresetValues = null
+    ps5PresetValues = ps5RtPresetValues = null
   }
 }
 
@@ -4536,6 +5419,7 @@ async function importSettings(): Promise<void> {
     config.launch = result.config.launch
     values = result.values
     hasSettingsBackup = true
+    launchBeforeReset = null
     setNotice(`Imported ${result.settingsCount} graphics settings and ${result.launchCount} launch options. Your previous settings were backed up.`)
   })
   presetBusy = false
@@ -4546,8 +5430,10 @@ async function importSettings(): Promise<void> {
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    if (!config.launch.optiscalerXefg) {
+      config.launch.useMfgUnlocker = true
+      void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+    }
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'
@@ -4571,6 +5457,20 @@ function applyBestPreset(): void {
     void flushSettingWrites('FSR Quality + FSR FG 2×')
   }
   refreshSettingsViewPreservingFocus()
+}
+
+const advancedResetFields = (): string[] => [
+  ...advancedEngineFields,
+  ...advancedOverrideFields,
+  ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
+]
+
+/** Puts a launch option back to its default. Whether `key` is one: a setting of the file is not. */
+function resetLaunchOption(key: string): boolean {
+  const def = definitions.get(key)
+  if ((def && !def.launchOnly) || !(key in boot.defaultLaunch)) return false
+  Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+  return true
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -4605,17 +5505,11 @@ async function resetActiveSettingsTab(): Promise<void> {
   const resetKeys = (keys: string[]) => {
     let launchChanged = false
     for (const key of keys) {
-      if (key === 'resolution') {
-        config.launch.resolution = boot.defaultLaunch.resolution
-        launchChanged = true
-        continue
-      }
       const def = definitions.get(key)
       if (def && !def.launchOnly) {
         delete values[key]
         pendingSettingWrites[key] = 'default'
-      } else if (key in boot.defaultLaunch) {
-        Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+      } else if (resetLaunchOption(key)) {
         launchChanged = true
       }
     }
@@ -4625,23 +5519,34 @@ async function resetActiveSettingsTab(): Promise<void> {
   let launchChanged = false
   let tabLabel = ''
   if (settingsTab === 'graphics') {
-    tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+    tabLabel = 'Display'
+    customResOpen = false
+    customResDraftW = null
+    customResDraftH = null
+    customResError = ''
+    launchChanged = resetKeys([...graphicsTabFields, 'display'])
+  } else if (settingsTab === 'hdrfx') {
+    tabLabel = 'HDR & FX'
+    launchChanged = resetKeys([...hdrColorFields, ...postfxFields])
+  } else if (settingsTab === 'world') {
+    tabLabel = 'World'
+    launchChanged = resetKeys([...worldFields, ...cameraFields])
+  } else if (settingsTab === 'interface') {
+    tabLabel = 'Interface'
+    launchChanged = resetKeys(interfaceOverlayFields)
   } else if (settingsTab === 'upscaling') {
-    tabLabel = 'Upscaling & Frame Gen'
+    tabLabel = 'Upscaling'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'raytracing') {
+    tabLabel = 'Ray Tracing'
+    launchChanged = resetKeys(rayTracingTabFields)
   } else if (settingsTab === 'sound') {
     tabLabel = 'Sound'
     resetKeys(soundTabFields)
     keepAudioDeviceName('default')
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
-    const allAdv = [
-      ...advancedEngineFields,
-      ...advancedOverrideFields,
-      ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
-    ]
-    launchChanged = resetKeys(allAdv)
+    launchChanged = resetKeys(advancedResetFields())
   }
 
   drawSettingsTabContent()
@@ -5279,6 +6184,7 @@ function renderSetup(): string {
           </button>
         </div>
       </section>
+      ${renderWaterSparkleCallout()}
       <section class="card" aria-label="PC checks">${list}</section>
       ${renderNative()}
       ${renderTequilaMigration()}
@@ -5440,9 +6346,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-best-preset':
       applyBestPreset()
       break
+    case 'water-sparkles-on':
+      setLaunchOptionValue('waterSparkles', true)
+      if (tab === 'Setup') renderPane()
+      break
     case 'apply-ps5-pro-preset':
-      await replaceSettings('apply_ps5_pro_preset')
-      // PS5 Pro runs as Series X (its texture pool), as in VK and LMB.
+    case 'apply-ps5-pro-rt-preset':
+      await replaceSettings(name === 'apply-ps5-pro-preset' ? 'apply_ps5_pro_preset' : 'apply_ps5_pro_rt_preset')
+      // Both run as Series X (its texture pool), as in VK and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
         void saveConfig('Console: Series X').catch(() => undefined)
@@ -5450,7 +6361,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       }
       break
     case 'restore-settings-backup':
-      await replaceSettings('restore_settings_backup')
+      if (launchBeforeReset) await undoReset()
+      else await replaceSettings('restore_settings_backup')
       break
     case 'export-settings':
       await exportSettings()
@@ -5458,7 +6370,19 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'import-settings':
       await importSettings()
       break
+    case 'install-optiscaler-xefg': {
+      const opti = optiscalerXefgStackState()
+      const toInstall = opti.missingIds.length ? opti.missingIds : ['optiscaler', 'dlssg-to-xefg', 'xess']
+      await installRuntimeIds(toInstall)
+      break
+    }
     case 'install-dlss-fg': {
+      if (config.launch.optiscalerXefg) {
+        const opti = optiscalerXefgStackState()
+        const toInstall = opti.missingIds.length ? opti.missingIds : ['optiscaler', 'dlssg-to-xefg', 'xess']
+        await installRuntimeIds(toInstall)
+        break
+      }
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
@@ -5482,6 +6406,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'reset-tab':
       await resetActiveSettingsTab()
+      break
+    case 'reset-all':
+      await resetAllSettings()
+      break
+    case 'undo-reset':
+      await undoReset()
       break
     case 'refresh-runtimes':
       await refreshRuntimes()
@@ -5781,6 +6711,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'check-update':
       await checkForUpdates(true)
       break
+    case 'show-release-notes':
+      if (!updateChecking && !updateInstalling && updateInfo && hasReleaseNotes(updateInfo)) {
+        openReleaseNotes(updateInfo, triggerBtn)
+      }
+      break
     case 'install-update':
       await installUpdate()
       break
@@ -5788,6 +6723,85 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       updateDismissed = true
       drawUpdateUi()
       break
+    case 'apply-custom-res':
+      applyCustomResolution()
+      break
+    case 'copy-launch-env': {
+      await flushSettingWrites()
+      await configQueue.catch(() => undefined)
+      const preview = await invoke<LaunchCommandPreview>('preview_launch_command', { config })
+      await navigator.clipboard.writeText(preview.formatted)
+      if (triggerBtn) {
+        const prev = triggerBtn.innerHTML
+        triggerBtn.innerHTML = `${icons.check}<span>Copied</span>`
+        window.setTimeout(() => {
+          triggerBtn.innerHTML = prev
+        }, 1600)
+      }
+      setNotice(`Copied launch command and ${preview.env.length} LARP_* variables to the clipboard.`)
+      break
+    }
+    case 'create-direct-shortcut': {
+      const created = await invoke<string>('create_direct_shortcut')
+      setNotice(`Created Desktop shortcut: ${created}`)
+      break
+    }
+    case 'load-releases': {
+      if (releasesLoading) break
+      releasesLoading = true
+      releasesError = ''
+      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      try {
+        await configQueue
+        const list = await invoke<ReleaseEntry[]>('list_releases')
+        releasesList = list
+        if (!selectedReleaseTag || !list.some(r => r.tag === selectedReleaseTag)) {
+          selectedReleaseTag = list.find(r => !r.isCurrent)?.tag ?? list[0]?.tag ?? ''
+        }
+      } catch (error) {
+        releasesError = String(error)
+        setNotice(error, true)
+      } finally {
+        releasesLoading = false
+        if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      }
+      break
+    }
+    case 'switch-release': {
+      if (updateInstalling) break
+      if (isBusyProcess()) {
+        setNotice('Stop TEQUILA before switching versions.', true)
+        break
+      }
+      if (runtimeBusy) {
+        setNotice('Wait for runtime installation to finish before switching versions.', true)
+        break
+      }
+      const entry = releasesList?.find(r => r.tag === selectedReleaseTag) ?? releasesList?.[0]
+      if (!entry || entry.isCurrent) break
+      if (!(await askBeforeVersionSwitch(entry))) break
+      closeReleaseNotes()
+      updateInstalling = true
+      updateDismissed = false
+      updateProgress = { stage: 'checking', message: `Switching to TEQUILA v${entry.version}…`, bytes: 0, total: null }
+      updateChrome()
+      try {
+        await configQueue
+        await invoke<UpdateInfo>('install_release', {
+          larpExe: config.paths.larpExe,
+          tag: entry.tag,
+          assetUrl: entry.assetUrl,
+          checksumsUrl: entry.checksumsUrl,
+        })
+      } catch (error) {
+        updateInstalling = false
+        updateProgress = undefined
+        setNotice(error, true)
+        updateChrome()
+        if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+      }
+      break
+    }
   }
 }
 
@@ -5815,8 +6829,21 @@ function drawUpdateUi(): void {
   }
 
   const banner = el('update-banner')
-  if (!banner) return
   const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  const canShowNotes = !updateInstalling && hasReleaseNotes(updateInfo)
+
+  const notesBtn = el<HTMLButtonElement>('rail-notes-btn')
+  if (notesBtn) {
+    const hideNotes = !canShowNotes || show
+    notesBtn.disabled = updateChecking || updateInstalling
+    if (notesBtn.hidden !== hideNotes) {
+      notesBtn.hidden = hideNotes
+      headerFitted = ''
+      fitHeader()
+    }
+  }
+
+  if (!banner) return
   banner.hidden = !show
   if (!show) return
 
@@ -5854,6 +6881,7 @@ function drawUpdateUi(): void {
           <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
+          ${canShowNotes ? `<button type="button" class="btn sm ghost" data-action="show-release-notes"${updateChecking ? ' disabled' : ''}>Patch notes</button>` : ''}
           <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
           <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
             <span>Update &amp; Restart</span>
@@ -5914,6 +6942,7 @@ async function installUpdate(): Promise<void> {
     setNotice('Wait for runtime installation to finish before updating.', true)
     return
   }
+  closeReleaseNotes()
   updateInstalling = true
   updateDismissed = false
   updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
@@ -5953,6 +6982,23 @@ function wireEvents(): void {
           b.setAttribute('aria-pressed', String(b.dataset.uiScale === button.dataset.uiScale))
         }
         await applyUiScale()
+        return
+      } else if (button.dataset.padSelectStart) {
+        padCaptureFailed = false
+        setPadChord('View+Menu', true)
+        return
+      } else if (button.dataset.padButton) {
+        padCapturing = false
+        padCaptureFailed = false
+        setPadChord(toggleChordButton(config.launch.padMenuChord, button.dataset.padButton))
+        return
+      } else if (button.dataset.padClear) {
+        padCaptureFailed = false
+        setPadChord('')
+        return
+      } else if (button.dataset.padCapture) {
+        if (button.dataset.padCapture === 'start') startPadCapture()
+        else stopPadCapture()
         return
       } else if (button.dataset.kbCancel) {
         capturingBind = null
@@ -6032,7 +7078,10 @@ function wireEvents(): void {
           saveTitleSetting(key, val)
           refreshSettingsViewPreservingFocus()
         } else {
-          setLaunchOptionValue(key as keyof LaunchOptions, val)
+          setLaunchOptionValue(
+            key as keyof LaunchOptions,
+            key === 'optiscalerXefgMultiplier' ? Number(val) : val,
+          )
         }
       } else if (button.dataset.revertKind && button.dataset.revertKey) {
         const kind = button.dataset.revertKind
@@ -6043,6 +7092,12 @@ function wireEvents(): void {
         } else if (key === 'mfgUnlocker') {
           await changePath('mfgUnlocker', '')
         } else {
+          if (key === 'resolution') {
+            customResOpen = false
+            customResDraftW = null
+            customResDraftH = null
+            customResError = ''
+          }
           const defVal = boot.defaultLaunch[key as keyof LaunchOptions]
           setLaunchOptionValue(key as keyof LaunchOptions, defVal)
         }
@@ -6069,7 +7124,7 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (marketPage.change(target)) return
     if (target.dataset.language !== undefined) {
-      void setLanguage(target.value)
+      void setLanguage(target.value).then(shareLanguage)
     } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle || target.dataset.modProfile || target.dataset.vtoggle || target.dataset.vise !== undefined) {
@@ -6079,6 +7134,15 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
+    } else if (target.dataset.configBool === 'showPlaytime') {
+      config.showPlaytime = (target as HTMLInputElement).checked
+      syncPlaytimeTicker()
+      updatePlaytimeUi()
+      updateHeroLiveReadout()
+      void saveConfig(`Show time played: ${config.showPlaytime ? 'On' : 'Off'}`).catch(() => undefined)
+    } else if (target.dataset.rollbackSelect !== undefined) {
+      selectedReleaseTag = target.value
+      if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
     } else if (target.dataset.discord) {
       const key = target.dataset.discord as keyof DiscordRpcConfig
       const dc = getDiscordConfig()
@@ -6133,6 +7197,16 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement
 
     if (marketPage.input(target) || debugTab.input(target)) return
+    if (target.dataset.customRes === 'w' || target.dataset.customRes === 'h') {
+      if (target.dataset.customRes === 'w') customResDraftW = target.value
+      else customResDraftH = target.value
+      if (customResError) {
+        customResError = ''
+        const warn = target.closest('.custom-res-inline')?.querySelector('.pad-chord-warning')
+        warn?.remove()
+      }
+      return
+    }
     if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
@@ -6153,8 +7227,19 @@ function wireEvents(): void {
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'audio_volume') {
-        saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
+      } else if (key === 'audio_volume' || key === 'neural_rendering_scale') {
+        const usual = key === 'audio_volume' ? 20 : 14
+        saveTitleSetting(key, idx === usual ? 'default' : `${idx * 5}%`, undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'color_temperature') {
+        const pct = idx - 100
+        saveTitleSetting(key, pct === 0 ? 'default' : pct > 0 ? `+${pct}%` : `${pct}%`, undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'first_person_fov') {
+        saveTitleSetting(key, String(idx), undefined, 180)
+        syncSliderInPlace(key)
+      } else if (key === 'yellow_filter' || key === 'nr_intensity' || key === 'nr_structure' || key === 'nr_tone' || key === 'nr_color_tone') {
+        saveTitleSetting(key, `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       }
     } else if (target.dataset.kbRange && bindingsState) {
@@ -6226,6 +7311,16 @@ function wireEvents(): void {
   document.addEventListener(
     'keydown',
     event => {
+      if ((event.target as Element | null)?.closest('.release-notes-dialog')) return
+      if (
+        event.key === 'Enter' &&
+        event.target instanceof HTMLInputElement &&
+        (event.target.dataset.customRes === 'w' || event.target.dataset.customRes === 'h')
+      ) {
+        event.preventDefault()
+        applyCustomResolution()
+        return
+      }
       if (capturingBind) {
         event.preventDefault()
         event.stopPropagation()
@@ -6313,6 +7408,8 @@ function wireEvents(): void {
   // What may have changed while the launcher was not in front.
   window.addEventListener('focus', () => {
     void refreshSettings()
+    void syncPadMenu()
+    void syncSteadyLight()
     void refreshMfgStatus()
     void refreshDevModeTip()
     void lookForGame()
@@ -6384,6 +7481,15 @@ async function applyUiScale(): Promise<void> {
     // outside Tauri (vite dev in a browser): CSS zoom is close enough
     document.documentElement.style.zoom = String(zoom)
   }
+}
+
+/** The game cannot read the page's own storage: the choice is in the settings file too, for the F10 menu of the next start. */
+function shareLanguage(): void {
+  const chosen = getLanguagePreference()
+  const language = chosen === 'auto' ? '' : chosen
+  if ((config.language ?? '') === language) return
+  config.language = language
+  void saveConfig().catch(() => undefined)
 }
 
 function renderLanguageControl(): string {
@@ -6491,6 +7597,9 @@ function mountShell(): void {
           <button type="button" class="top-bmc-btn" data-action="open-link" data-link="bmc" title="Buy Me a Coffee — buymeacoffee.com/recompdev">
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
+          <button type="button" class="top-notes-btn" id="rail-notes-btn" data-action="show-release-notes" title="View release patch notes" hidden>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Patch notes</span>
+          </button>
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
             <span class="rail-update-ver">v${esc(boot?.appVersion || packageVersion)}</span>
           </button>
@@ -6518,6 +7627,12 @@ function mountShell(): void {
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
                     <p class="page-meta" id="topbar-meta"></p>
+                  </div>
+                  <div class="hero-playtime" id="hero-playtime" aria-label="Time played"${isPlaytimeVisible() ? '' : ' hidden'}>
+                    ${icons.clock}
+                    <span>Time played</span>
+                    <strong id="hero-playtime-val" data-no-i18n>0m</strong>
+                    <span id="hero-playtime-live-wrap" hidden><span class="hero-playtime-sep">·</span> <span class="hero-playtime-live" id="hero-playtime-live" data-no-i18n>00:00</span></span>
                   </div>
                   <button type="button" class="hero-status-pill" data-action="rail-status" title="Open Console / Show details">
                     <span class="dot" id="rail-status-dot"></span>
@@ -6585,8 +7700,10 @@ async function askHardware(): Promise<void> {
   if (tab === 'Play') {
     updateFactsBar()
     updateQuickGraphics()
-  } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+  } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'graphics')) {
     drawSettingsTabContent()
+  } else if (tab === 'Setup') {
+    renderPane()
   }
   const meta = el('topbar-meta')
   if (meta && tab === 'Play') meta.textContent = getTopbarSubtitle()
@@ -6619,9 +7736,13 @@ async function main(): Promise<void> {
   ])
   boot = started
   config = boot.config
+  shareLanguage()
+  playtime = boot.playtime
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   outsideGame = running === true
   benchmarkAvailable = benchmark === true
+  syncPlaytimeTicker()
+  updatePlaytimeUi()
   void refreshBenchmark()
   syncGameRunning()
 
@@ -6710,6 +7831,11 @@ async function main(): Promise<void> {
       discordStatus = payload
       updateDiscordStatusLine()
       if (payload.gameRunning !== gameRuns()) void lookForGame()
+    }),
+    listen<Playtime>('playtime-updated', ({ payload }) => {
+      playtime = payload
+      syncPlaytimeTicker()
+      updatePlaytimeUi()
     }),
   ])
 
